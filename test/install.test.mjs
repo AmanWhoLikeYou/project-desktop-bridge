@@ -9,11 +9,14 @@ import { planCodexToml } from '../src/install-toml.mjs';
 
 const link = { id: 'collaboration', antigravity: { projectId: 'project-id' } };
 const entry = fileURLToPath(new URL('../src/main.mjs', import.meta.url));
+const agSkillSource = fileURLToPath(new URL('../skills/antigravity/project-desktop-bridge/SKILL.md', import.meta.url));
+const codexSkillSource = fileURLToPath(new URL('../skills/codex/project-desktop-bridge/SKILL.md', import.meta.url));
 const mcpName = 'project-desktop-bridge';
 const hookName = 'project-bridge-collaboration-stop';
 const node = process.execPath;
 const quote = JSON.stringify;
 const read = file => readFileSync(file, 'utf8');
+const readNormalized = file => read(file).replaceAll('\r\n', '\n');
 const json = file => JSON.parse(read(file));
 const writeJson = (file, value) => writeFileSync(file, JSON.stringify(value));
 
@@ -35,7 +38,9 @@ function fixture(t) {
   applyInstall(planInstall(link, options).updates, backups);
   const ag = path.join(home, '.gemini', 'config');
   return { home, backups, options, codex: path.join(home, '.codex', 'config.toml'),
-    mcp: path.join(ag, 'mcp_config.json'), hooks: path.join(ag, 'hooks.json') };
+    mcp: path.join(ag, 'mcp_config.json'), hooks: path.join(ag, 'hooks.json'),
+    agSkill: path.join(ag, 'skills', mcpName, 'SKILL.md'),
+    codexSkill: path.join(home, '.codex', 'skills', mcpName, 'SKILL.md') };
 }
 
 test('matching TOML fields accept quoted sections, comments, multiline args and custom timeouts', t => {
@@ -161,4 +166,41 @@ test('a failed later write rolls back an earlier replacement and keeps the exist
   assert.deepEqual(readdirSync(path.dirname(second)), [path.basename(collision)]);
   const [backup] = readdirSync(backups);
   assert.equal(read(path.join(backups, backup, '0-config.toml')), original);
+});
+
+test('install syncs dedicated Antigravity and Codex skills and guards customized skills behind --update', t => {
+  const { options, backups, agSkill, codexSkill } = fixture(t);
+  assert.equal(read(agSkill), readNormalized(agSkillSource));
+  assert.equal(read(codexSkill), readNormalized(codexSkillSource));
+  for (const skill of [agSkill, codexSkill]) {
+    const body = read(skill);
+    assert.match(body, /默认省略 `linkId`/);
+    assert.match(body, /未明确要求续派时.*新建/);
+    assert.match(body, /`PROJECT_MATCH_NOT_FOUND`/);
+    assert.match(body, /`PROJECT_MATCH_AMBIGUOUS`.*`root`/);
+  }
+  const agBody = read(agSkill);
+  assert.match(agBody, /`6\.2 sol`、`6\.2sol` 和 `GPT-6\.2-Sol` 对应精确模型 ID `gpt-6\.2-sol`/);
+  assert.match(agBody, /其他用户显式指定的模型名原样传给 Codex 校验/);
+  assert.match(agBody, /默认使用 `xhigh`/);
+  assert.match(agBody, /低=`low`、中=`medium`、高=`high`、极高=`xhigh`、`ultra`=`ultra`/);
+  assert.match(agBody, /必须调用 `ask_question` 并等待/);
+  assert.match(agBody, /PROJECT_MATCH_NOT_FOUND.*重试.*禁止.*`worker-relay`/);
+  assert.match(read(codexSkill), /WORKER_UNAVAILABLE.*node src\/main\.mjs pair.*node src\/install\.mjs.*--apply/);
+  assert.deepEqual(planInstall(link, options).updates, []);
+
+  writeFileSync(agSkill, '# custom antigravity skill\n');
+  assert.throws(() => planInstall(link, options), { code: 'SKILL_CONFIG_CONFLICT', message: /Antigravity/ });
+  writeFileSync(codexSkill, '# custom codex skill\n');
+  const { updates } = planInstall(link, { ...options, update: true });
+  assert.deepEqual(updates.map(({ file, fields }) => [file, fields]), [
+    [agSkill, ['content']],
+    [codexSkill, ['content']]
+  ]);
+  const backup = applyInstall(updates, backups);
+  assert.equal(read(path.join(backup, '0-SKILL.md')), '# custom antigravity skill\n');
+  assert.equal(read(path.join(backup, '1-SKILL.md')), '# custom codex skill\n');
+  assert.equal(read(agSkill), readNormalized(agSkillSource));
+  assert.equal(read(codexSkill), readNormalized(codexSkillSource));
+  assert.deepEqual(planInstall(link, options).updates, []);
 });

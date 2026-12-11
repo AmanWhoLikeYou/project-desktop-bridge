@@ -9,7 +9,10 @@ import { installedLink } from './store.mjs';
 
 const name = 'project-desktop-bridge';
 const entrypoint = fileURLToPath(new URL('./main.mjs', import.meta.url));
+const antigravitySkillSource = fileURLToPath(new URL('../skills/antigravity/project-desktop-bridge/SKILL.md', import.meta.url));
+const codexSkillSource = fileURLToPath(new URL('../skills/codex/project-desktop-bridge/SKILL.md', import.meta.url));
 const read = file => existsSync(file) ? readFileSync(file, 'utf8') : null;
+const readNormalized = file => readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
 const parse = value => value?.replace(/^\uFEFF/, '').trim() ? JSON.parse(value.replace(/^\uFEFF/, '')) : {};
 const json = value => JSON.stringify(value, null, 2) + '\n';
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -75,6 +78,12 @@ function planHook(config, hookName, command, linkId, update) {
     handlers[index].command = command;
   }
   return [hookName + '.Stop[' + index + '].command'];
+}
+
+function planSkill(saved, expected, label, update) {
+  if (saved === expected) return [];
+  if (saved !== null) must(update, 'SKILL_CONFIG_CONFLICT', 'The ' + label + ' skill differs from the bridge skill');
+  return ['content'];
 }
 
 export function planInstall(link, { home = homedir(), runtime = process.execPath, host = wslHost, update = false, repairAssignment = false } = {}) {
@@ -145,6 +154,19 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   const settingsFields = Object.entries(agSettings.sidecars[sidecarId]).filter(([key, value]) => !equal(current?.[key], value))
     .map(([key]) => 'sidecars.' + sidecarId + '.' + key);
   addJson(settings, savedSettings, agSettings, settingsFields);
+
+  const agSkill = path.join(agConfig, 'skills', name, 'SKILL.md');
+  const savedAgSkill = read(agSkill);
+  const expectedAgSkill = readNormalized(antigravitySkillSource);
+  const agSkillFields = planSkill(savedAgSkill, expectedAgSkill, 'Antigravity', update);
+  add(agSkill, savedAgSkill, expectedAgSkill, agSkillFields);
+
+  const codexSkill = path.join(home, '.codex', 'skills', name, 'SKILL.md');
+  const savedCodexSkill = read(codexSkill);
+  const expectedCodexSkill = readNormalized(codexSkillSource);
+  const codexSkillFields = planSkill(savedCodexSkill, expectedCodexSkill, 'Codex', update);
+  add(codexSkill, savedCodexSkill, expectedCodexSkill, codexSkillFields);
+
   return { updates, hook: { file: hooksFile, name: hookName, config: hooksConfig[hookName] } };
 }
 

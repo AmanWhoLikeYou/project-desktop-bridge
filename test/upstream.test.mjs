@@ -27,6 +27,7 @@ function upstreamFixture(root, version, broken = false) {
   const modules = {
     'native-relay': 'export class NativeDesktopRelay { ' + (broken ? '' : 'requestDesktop() {}') +
       ' } export function desktopTaskSocketPath() {} export function accountRelaySocketPath() {}',
+    'native-creation-receipts': 'export function creationRequestHash() {}',
     'bridge-account-context': 'export function readBridgeAccounts() {} export function requireBridgeAccounts() {} export function assertAccountIdentity() {}',
     'codex-sender-context': 'export function readCodexSenderContext() {} export function resolveCodexSenderContext() {}',
     'antigravity-sender-context': 'export function readAntigravityConfigurationJson() {}',
@@ -59,6 +60,7 @@ test('upstream accepts compatible 2.x versions and validates the adapter methods
   const adapter = upstream(installed);
   const modules = await adapter.desktop();
   assert.equal(typeof modules.native.NativeDesktopRelay.prototype.requestDesktop, 'function');
+  assert.equal(typeof modules.creationReceipts.creationRequestHash, 'function');
   assert.equal(typeof modules.codexSender.resolveCodexSenderContext, 'function');
   assert.equal((await adapter.relay()).accounts, modules.accounts);
   assert.equal(typeof (await adapter.sidecar()).createAntigravityParentGuard, 'function');
@@ -77,6 +79,10 @@ test('upstream accepts compatible 2.x versions and validates the adapter methods
   const missing = path.join(root, 'missing-module');
   write(path.join(missing, 'package.json'), '{"version":"2.8.0"}');
   await assert.rejects(upstream(missing).relay(), { code: 'UPSTREAM_INCOMPATIBLE' });
+  const malformedReceipt = path.join(root, 'missing-receipt-hash');
+  upstreamFixture(malformedReceipt, '2.7.9');
+  write(path.join(malformedReceipt, 'src', 'native-creation-receipts.mjs'), 'export const creationRequestHash = 0;');
+  await assert.rejects(upstream(malformedReceipt).desktop(), { code: 'UPSTREAM_INCOMPATIBLE', message: /creationRequestHash/ });
 });
 
 test('MCP dependencies resolve locally first and can fall back individually to the upstream package', t => {

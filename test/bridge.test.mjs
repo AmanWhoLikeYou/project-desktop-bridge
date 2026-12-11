@@ -1,20 +1,39 @@
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { assertChatScope, directory, sharedFolder } from '../src/config.mjs';
+import { assertChatScope, defaultCodexEffort, defaultCodexModel, digest, directory, sharedFolder } from '../src/config.mjs';
 import { createDesktop } from '../src/desktop.mjs';
 import { finalStates, openStore } from '../src/store.mjs';
 import { antigravityResult, codexResult, parseAntigravityLog, returnMarker, taskMarker } from '../src/transcript.mjs';
-import { workOnce } from '../src/worker.mjs';
+import { publicJob, submitJob, workOnce } from '../src/worker.mjs';
 
 const here = directory(process.cwd());
 const link = { id: 'collaboration', root: here, codex: { projectId: randomUUID(), hostId: 'local' }, antigravity: { projectId: randomUUID() } };
 const transcriptBaseline = () => ({ offset: 0, identity: null });
+
+function databaseFixture(t) {
+  const parent = realpathSync.native(tmpdir());
+  const folder = mkdtempSync(path.join(parent, 'project-bridge-db-'));
+  const file = path.join(folder, 'bridge.sqlite');
+  const connections = [];
+  t.after(() => {
+    for (const db of connections.reverse()) db.close();
+    assert.equal(path.dirname(realpathSync.native(folder)), parent);
+    for (const suffix of ['', '-wal', '-shm']) rmSync(file + suffix, { force: true });
+    rmdirSync(folder);
+  });
+  return { file, open() {
+    const connection = openStore(file);
+    connections.push(connection);
+    return connection;
+  } };
+}
 
 function request(provider, target, returnMode = 'notify') {
   return { linkId: link.id, origin: { id: randomUUID(), provider }, requestId: randomUUID(), target,
@@ -29,19 +48,20 @@ function finalTurn(id, text) {
   return { id, status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text }] };
 }
 
-async function codexDesktop(dispatch) {
+async function codexDesktop(dispatch, verifyAccount = () => {}) {
   class NativeDesktopRelay {
     async requestDesktop(operation, args, options) {
       await options.beforeSend?.();
       if (operation === 'list_projects') {
         return { result: { projects: [{ projectId: link.codex.projectId, hostId: 'local', projectKind: 'local', path: here.path }] } };
       }
-      return { result: await dispatch(operation, args) };
+      return { result: await dispatch(operation, args, options) };
     }
   }
   const modules = {
     native: { NativeDesktopRelay, desktopTaskSocketPath() {}, accountRelaySocketPath() {} },
-    accounts: { readBridgeAccounts() {}, requireBridgeAccounts: () => ({ codex: 'test-account' }), assertAccountIdentity() {} },
+    creationReceipts: { creationRequestHash: digest },
+    accounts: { readBridgeAccounts() {}, requireBridgeAccounts: () => ({ codex: 'test-account' }), assertAccountIdentity: verifyAccount },
     agConfig: { readAntigravityConfigurationJson: async () => ({
       id: link.antigravity.projectId, projectResources: { resources: [{ folderUri: pathToFileURL(here.path).href }] }
     }) }
@@ -88,6 +108,40 @@ test('the job receipt is idempotent and bound to origin and account', () => {
   store.close();
 });
 
+test('authenticated repeats bypass availability checks and Codex settings are rejected for Antigravity', async t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const input = request('antigravity', { chatId: randomUUID() }, 'inline');
+  const { origin, account } = input;
+  let reads = 0;
+  const desktop = { async read() { reads++; } };
+  await assert.rejects(submitJob(store, desktop, link, origin, account, input), { code: 'WORKER_UNAVAILABLE' });
+  store.heartbeat(link.id);
+  const saved = await submitJob(store, desktop, link, origin, account, input);
+  const existing = store.read(saved.jobId);
+  const defaults = { model: defaultCodexModel, effort: defaultCodexEffort };
+  assert.equal(existing.fingerprint, digest([input.target, input.prompt, input.returnMode, account, defaults]));
+  assert.equal(store.existingRequest({ ...input, ...defaults }).id, saved.jobId);
+  assert.equal(reads, 1);
+  t.mock.method(Date, 'now', () => existing.createdAt + 180000);
+  assert.equal((await submitJob(store, desktop, link, origin, account, input)).jobId, saved.jobId);
+  assert.equal((await submitJob(store, desktop, link, origin, account, { ...input, ...defaults })).jobId, saved.jobId);
+  await assert.rejects(submitJob(store, desktop, link, origin, account, { ...input, model: 'other-model' }), { code: 'REQUEST_CONFLICT' });
+  await assert.rejects(submitJob(store, desktop, link, { ...origin, resultTurn: true }, account, input), { code: 'RESULT_LOOP' });
+  const reverse = { ...origin, provider: 'codex' };
+  await assert.rejects(submitJob(store, desktop, link, reverse, account, { ...input, model: 'a-model' }), { code: 'UNSUPPORTED_OPTION' });
+  await assert.rejects(submitJob(store, desktop, link, reverse, account, { ...input, effort: 'none' }), { code: 'UNSUPPORTED_OPTION' });
+  assert.equal(reads, 1);
+  const configured = { ...input, requestId: randomUUID(), model: 'a-model', effort: 'xhigh' };
+  const configuredJob = store.submit(configured);
+  assert.equal(store.existingRequest({ ...configured, model: ' a-model ' }).id, configuredJob.id);
+  assert.throws(() => store.submit({ ...configured, effort: 'high' }), { code: 'REQUEST_CONFLICT' });
+  const legacy = { ...input, requestId: randomUUID() };
+  const legacyJob = store.submit(legacy);
+  assert.equal((await submitJob(store, desktop, link, origin, account, legacy)).jobId, legacyJob.id);
+  assert.equal(store.read(legacyJob.id).model, undefined);
+});
+
 test('new and existing native targets complete in both directions and notify their exact source once', async () => {
   const store = openStore(':memory:');
   const existing = randomUUID();
@@ -95,6 +149,7 @@ test('new and existing native targets complete in both directions and notify the
   const jobs = inputs.map(input => store.submit(input));
   const events = [];
   const desktop = {
+    creationRequestHash: () => 'a'.repeat(64),
     transcriptBaseline,
     validateLink: async () => {},
     async send(_link, provider, target, prompt) {
@@ -208,8 +263,7 @@ test('a bound Codex job recovers from truncated input and unblocks the next job 
   await workOnce(store, desktop, link);
   assert.equal(store.read(saved.id).state, 'completed');
   assert.equal(store.read(saved.id).result, 'first reply');
-  assert.equal(sends, 0);
-  await workOnce(store, desktop, link);
+  assert.equal(sends, 1);
   assert.equal(store.read(queued.id).state, 'accepted');
   assert.equal(store.read(queued.id).nativeTurnId, nextTurnId);
   await workOnce(store, desktop, link);
@@ -247,6 +301,119 @@ test('native receipts bind an explicit first turn, and a thread-only receipt sti
   assert.equal(store.read(first.id).result, 'explicit');
   assert.equal(store.read(second.id).nativeTurnId, secondTurnId);
   assert.equal(store.read(second.id).result, 'marker');
+});
+
+test('Codex creation recovery checks the original receipt before scanning and binds the verified turn', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const job = store.submit({ ...request('antigravity', { title: 'Recover me' }, 'inline'), model: 'fixture-model', effort: 'xhigh' });
+  const threadId = randomUUID();
+  const turnId = randomUUID();
+  const calls = [];
+  let receiptStatus = 'pending';
+  const desktop = await codexDesktop((operation, args, options) => {
+    calls.push({ operation, args, receiptId: options.creationReceiptId, hash: store.read(job.id).creationRequestHash });
+    if (operation === 'create_thread') throw new Error('reply lost');
+    if (operation === 'get_creation_receipt') {
+      if (['pending', 'missing'].includes(receiptStatus)) return { status: receiptStatus };
+      if (receiptStatus === 'failed') return { status: 'failed', error: { message: 'Return validation failed after send' } };
+      return { status: 'completed', result: { threadId, hostId: link.codex.hostId, firstTurn: { id: turnId } } };
+    }
+    if (operation === 'list_threads') return { threads: [] };
+    const row = codexThread(threadId);
+    if (receiptStatus === 'wrongScope') row.projectId = randomUUID();
+    return { thread: row, turns: [finalTurn(turnId, 'original result')] };
+  });
+  await workOnce(store, desktop, link);
+  const created = calls.shift();
+  assert.equal(created.operation, 'create_thread');
+  assert.equal(created.receiptId, job.id);
+  assert.equal(created.args.model, 'fixture-model');
+  assert.equal(created.args.thinking, 'xhigh');
+  assert.equal(created.hash, digest(created.args));
+  assert.equal(store.read(job.id).state, 'delivery_unknown');
+
+  for (receiptStatus of ['pending', 'missing', 'failed', 'wrongScope', 'completed']) {
+    now += 4000;
+    await workOnce(store, desktop, link);
+    const recovered = store.read(job.id);
+    assert.equal(calls[0].operation, 'get_creation_receipt');
+    assert.deepEqual(calls[0].args, { receiptId: job.id, requestHash: created.hash });
+    assert.equal(calls.some(call => call.operation === 'create_thread'), false);
+    if (receiptStatus === 'completed') {
+      assert.equal(recovered.state, 'completed');
+      assert.equal(recovered.targetChatId, threadId);
+      assert.equal(recovered.nativeTurnId, turnId);
+      assert.equal(recovered.result, 'original result');
+      assert.equal(recovered.recovered, true);
+      assert.equal(calls.some(call => call.operation === 'list_threads'), false);
+    } else {
+      assert.equal(recovered.state, 'delivery_unknown');
+      assert.equal(recovered.targetChatId, undefined);
+      assert.equal(calls.at(-1).operation, 'list_threads');
+      if (receiptStatus === 'failed') assert.equal(recovered.diagnostic.code, 'CREATION_RECEIPT_FAILED');
+      if (receiptStatus === 'wrongScope') assert.equal(recovered.diagnostic.code, 'CHAT_OUT_OF_SCOPE');
+    }
+    calls.length = 0;
+  }
+});
+
+test('a missing receipt falls back to the exact task marker, and Codex follow-ups transmit options', async t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const job = store.submit(request('antigravity', { title: 'Find by marker' }, 'inline'));
+  store.update(job, 'delivery_unknown', { creationRequestHash: 'a'.repeat(64) });
+  const row = codexThread(randomUUID());
+  const turnId = randomUUID();
+  let followUpArgs;
+  const desktop = await codexDesktop((operation, args) => {
+    if (operation === 'get_creation_receipt') return { status: 'missing' };
+    if (operation === 'list_threads') return { threads: [row] };
+    if (operation === 'send_message_to_thread') {
+      followUpArgs = args;
+      return { threadId: row.id, turnId: randomUUID() };
+    }
+    assert.equal(operation, 'read_thread');
+    const turn = finalTurn(turnId, 'result from marker');
+    turn.items.unshift({ type: 'userMessage', content: [{ type: 'text', text: taskMarker(job.id) }] });
+    return { thread: row, turns: [turn] };
+  });
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).nativeTurnId, turnId);
+  assert.equal(store.read(job.id).result, 'result from marker');
+  const input = { ...request('antigravity', { chatId: row.id }, 'inline'), model: ' a-model ', effort: 'none' };
+  store.heartbeat(link.id);
+  const next = await submitJob(store, desktop, link, input.origin, input.account, input);
+  assert.equal(store.read(next.jobId).model, 'a-model');
+  assert.equal((await submitJob(store, desktop, link, input.origin, input.account, { ...input, model: 'a-model' })).jobId, next.jobId);
+  await assert.rejects(submitJob(store, desktop, link, input.origin, input.account, { ...input, model: ' ' }), { code: 'INVALID_MODEL' });
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(next.jobId).state, 'accepted');
+  assert.equal(followUpArgs.model, 'a-model');
+  assert.equal(followUpArgs.thinking, 'none');
+});
+
+test('account verification failure after a native write leaves delivery uncertain', async t => {
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const job = store.submit(request('antigravity', { chatId: randomUUID() }, 'inline'));
+  let sent = false;
+  const desktop = await codexDesktop((operation, args) => {
+    if (operation === 'read_thread') return { thread: codexThread(args.threadId) };
+    assert.equal(operation, 'send_message_to_thread');
+    sent = true;
+    return { threadId: args.threadId, turnId: randomUUID() };
+  }, () => {
+    if (sent) throw Object.assign(new Error('Account changed'), { code: 'BRIDGE_ACCOUNT_CHANGED', deliveryState: 'not_sent' });
+  });
+  await workOnce(store, desktop, link);
+  const current = store.read(job.id);
+  assert.equal(sent, true);
+  assert.equal(current.state, 'delivery_unknown');
+  assert.equal(current.diagnostic.code, 'BRIDGE_ACCOUNT_CHANGED');
+  assert.match(current.diagnostic.reason, /after dispatch/);
 });
 
 test('the WSL gateway checks the project once before a write and preserves cursor and receipt fields', { skip: process.platform !== 'win32' }, t => {
@@ -287,14 +454,22 @@ test('the WSL gateway checks the project once before a write and preserves curso
     export class NativeDesktopRelay {
       async requestDesktop(operation, args, options) {
         await options.beforeSend();
-        appendFileSync(${JSON.stringify(trace)}, operation + '\\n');
+        appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ operation, args }) + '\\n');
         if (operation === 'list_projects') {
           const projects = process.env.PROJECT_BRIDGE_TEST_MISSING_PROJECT === '1'
-            ? [] : ${JSON.stringify([{ projectId, hostId, projectKind: 'remote', path: root }])};
+            ? [] : ${JSON.stringify([{ projectId, hostId, projectKind: 'remote', path: root },
+              { projectId: randomUUID(), hostId: 'remote-wsl:Other', projectKind: 'remote', path: root },
+              { projectId: randomUUID(), hostId, projectKind: 'local', path: root }])};
+          if (projects.length && process.env.PROJECT_BRIDGE_TEST_PROJECT_PATH) projects[0].path = process.env.PROJECT_BRIDGE_TEST_PROJECT_PATH;
           return { result: { projects } };
         }
         if (operation === 'read_thread') return { result: { ...${JSON.stringify(snapshot)}, page: { nextCursor: args.cursor } } };
         if (operation === 'list_threads') return { result: ${JSON.stringify(rawInventory)} };
+        if (operation === 'get_creation_receipt') {
+          const result = ${JSON.stringify(createReceipt)};
+          if (process.env.PROJECT_BRIDGE_TEST_WRONG_HOST === '1') result.hostId = 'remote-wsl:Other';
+          return { result: { status: 'completed', result } };
+        }
         if (args.prompt === 'uncertain') throw Object.assign(new Error('lost receipt'), { sent: false, reachedCompanion: true });
         return { result: operation === 'create_thread' ? ${JSON.stringify(createReceipt)} : ${JSON.stringify(sendReceipt)} };
       }
@@ -302,32 +477,70 @@ test('the WSL gateway checks the project once before a write and preserves curso
   `);
   const gateway = fileURLToPath(new URL('../src/wsl-native.mjs', import.meta.url));
   const options = args => ({
-    env: { ...process.env, PROJECT_BRIDGE_UPSTREAM: folder, PROJECT_BRIDGE_TEST_MISSING_PROJECT: '0' }, windowsHide: true, encoding: 'utf8',
+    env: { ...process.env, PROJECT_BRIDGE_UPSTREAM: folder, PROJECT_BRIDGE_TEST_MISSING_PROJECT: '0', PROJECT_BRIDGE_TEST_WRONG_HOST: '0' },
+    windowsHide: true, encoding: 'utf8',
     input: JSON.stringify({ account, hostId, projectId, root, receiptId: randomUUID(), args })
   });
   const invoke = (operation, args) => JSON.parse(execFileSync(process.execPath, [gateway, operation], options(args)));
   const takeTrace = () => {
-    const operations = readFileSync(trace, 'utf8').trim().split('\n');
+    const calls = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     writeFileSync(trace, '');
-    return operations;
+    return calls;
   };
-  assert.deepEqual(invoke('send_message_to_thread', { threadId, prompt: 'task' }), sendReceipt);
-  assert.deepEqual(takeTrace(), ['list_projects', 'read_thread', 'send_message_to_thread']);
-  assert.deepEqual(invoke('create_thread', { title: 'Test', prompt: 'task' }), createReceipt);
-  assert.deepEqual(takeTrace(), ['list_projects', 'create_thread']);
+  const sendArgs = { threadId, prompt: 'task', model: 'fixture-model', thinking: 'xhigh' };
+  const createArgs = { title: 'Test', prompt: 'task', target: { type: 'project', projectId, environment: { type: 'local' } }, thinking: 'xhigh' };
+  const receiptArgs = { receiptId: randomUUID(), requestHash: digest(createArgs) };
+  const checkTrace = (operations, lastArgs) => {
+    const calls = takeTrace();
+    assert.deepEqual(calls.map(call => call.operation), operations);
+    if (lastArgs) assert.deepEqual(calls.at(-1).args, lastArgs);
+  };
+  assert.deepEqual(invoke('send_message_to_thread', sendArgs), sendReceipt);
+  checkTrace(['list_projects', 'read_thread', 'send_message_to_thread'], sendArgs);
+  assert.deepEqual(invoke('create_thread', createArgs), createReceipt);
+  checkTrace(['list_projects', 'create_thread'], createArgs);
+  assert.deepEqual(invoke('get_creation_receipt', receiptArgs), { status: 'completed', result: createReceipt });
+  const receiptTrace = takeTrace();
+  assert.deepEqual(receiptTrace.map(call => call.operation), ['list_projects', 'get_creation_receipt', 'read_thread']);
+  assert.deepEqual(receiptTrace[1].args, receiptArgs);
+  const mismatched = options(receiptArgs);
+  mismatched.env.PROJECT_BRIDGE_TEST_WRONG_HOST = '1';
+  const wrongHost = spawnSync(process.execPath, [gateway, 'get_creation_receipt'], mismatched);
+  assert.equal(wrongHost.status, 1);
+  assert.equal(JSON.parse(wrongHost.stderr).code, 'WSL_CREATION_SCOPE');
+  checkTrace(['list_projects', 'get_creation_receipt']);
   assert.deepEqual(invoke('read_thread', { threadId, turnLimit: 5, cursor: 'next-page' }).page, { nextCursor: 'next-page' });
-  assert.deepEqual(takeTrace(), ['list_projects', 'read_thread']);
+  checkTrace(['list_projects', 'read_thread']);
   assert.deepEqual(invoke('list_threads', {}), { threads: [snapshot.thread], pinnedThreads: [], truncated: true });
-  assert.deepEqual(takeTrace(), ['list_projects', 'list_threads']);
-  const missing = options({ title: 'Test', prompt: 'task' });
+  checkTrace(['list_projects', 'list_threads']);
+  const missing = options(createArgs);
   missing.env.PROJECT_BRIDGE_TEST_MISSING_PROJECT = '1';
   const rejected = spawnSync(process.execPath, [gateway, 'create_thread'], missing);
   assert.equal(rejected.status, 1);
   assert.equal(JSON.parse(rejected.stderr).code, 'WSL_PROJECT_SCOPE');
-  assert.deepEqual(takeTrace(), ['list_projects']);
+  checkTrace(['list_projects']);
   const uncertain = spawnSync(process.execPath, [gateway, 'send_message_to_thread'], options({ threadId, prompt: 'uncertain' }));
   assert.equal(uncertain.status, 1);
   assert.equal(JSON.parse(uncertain.stderr).deliveryState, 'unknown');
+  checkTrace(['list_projects', 'read_thread', 'send_message_to_thread']);
+  const discover = (operation, args, host = hostId) => {
+    const request = options(args);
+    request.input = JSON.stringify({ account, hostId: host, args });
+    return spawnSync(process.execPath, [gateway, operation], request);
+  };
+  assert.deepEqual(JSON.parse(discover('list_projects', {}).stdout), { projects: [{ projectId, hostId, projectKind: 'remote', path: root }] });
+  checkTrace(['list_projects']);
+  assert.deepEqual(JSON.parse(discover('read_thread', { threadId, turnLimit: 5, includeOutputs: true }).stdout).thread, snapshot.thread);
+  checkTrace(['read_thread'], { threadId, turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 16000 });
+  assert.equal(JSON.parse(discover('read_thread', { threadId }, 'remote-wsl:Other').stderr).code, 'WSL_THREAD_SCOPE');
+  checkTrace(['read_thread']);
+  assert.equal(JSON.parse(discover('send_message_to_thread', sendArgs).stderr).code, 'INVALID_WSL_REQUEST');
+  const savedPath = '/home/bridge-tests/project-alias';
+  const aliased = options(sendArgs);
+  aliased.input = JSON.stringify({ ...JSON.parse(aliased.input), projectPath: savedPath });
+  aliased.env.PROJECT_BRIDGE_TEST_PROJECT_PATH = savedPath;
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, [gateway, 'send_message_to_thread'], aliased)), sendReceipt);
+  checkTrace(['list_projects', 'read_thread', 'send_message_to_thread'], sendArgs);
 });
 
 test('Codex history uses scoped cursors only for a bound turn and limits traversal', async () => {
@@ -477,6 +690,7 @@ test('idle grace expires across a restart, releases the target, and enqueues one
   assert.equal(expired.diagnostic.code, 'RESULT_UNVERIFIED');
   assert.match(expired.diagnostic.reason, /idle/);
   assert.equal(expired.seq, observed.seq + 1);
+  now = store.read(queued.id).retryAt;
   await workOnce(store, desktop, link);
   assert.equal(store.read(queued.id).state, 'accepted');
   await workOnce(store, desktop, link);
@@ -488,14 +702,14 @@ test('idle grace expires across a restart, releases the target, and enqueues one
   assert.match(notifications[0].prompt, /unverified（结果待核实）/);
 });
 
-test('unreadable history has a hard deadline, while fresh evidence of activity preserves a live job', async t => {
+test('only unbound delivery retains the hard reconciliation deadline', async t => {
   let now = 1000;
   t.mock.method(Date, 'now', () => now);
   const store = openStore(':memory:');
   t.after(() => store.close());
   const first = store.submit(request('antigravity', { chatId: randomUUID() }, 'inline'));
   const second = store.submit(request('antigravity', { chatId: randomUUID() }, 'inline'));
-  store.update(first, 'running', { nativeTurnId: 'first' });
+  store.update(first, 'delivery_unknown');
   store.update(second, 'running', { nativeTurnId: 'second' });
   let readable = false;
   const desktop = { validateLink: async () => {}, async observe(_link, _provider, _chat, _marker, _account, turnId) {
@@ -516,6 +730,235 @@ test('unreadable history has a hard deadline, while fresh evidence of activity p
   assert.equal(active.state, 'needs_input');
   assert.equal(active.reconcileDeadline, null);
   assert.equal(active.idleDeadline, null);
+});
+
+test('a bound job stays active for 15 minutes and recovers after a longer-than-two-minute outage', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const job = store.submit(request('antigravity', { chatId: randomUUID() }, 'inline'));
+  const turnId = randomUUID();
+  store.update(job, 'accepted', { targetChatId: job.target.chatId, nativeTurnId: turnId });
+  assert.equal(Object.hasOwn(publicJob(store.read(job.id)), 'observationState'), false);
+  let observed = 'running';
+  let reads = 0;
+  const desktop = { validateLink: async () => {}, async observe(_link, _provider, _chat, _marker, _account, id) {
+    assert.equal(id, turnId);
+    reads++;
+    if (observed === 'offline') throw Object.assign(new Error('relay offline'), { code: 'RELAY_TIMEOUT' });
+    return { outcome: { state: observed, nativeTurnId: turnId, result: 'finished' }, active: observed !== 'completed' };
+  } };
+  await workOnce(store, desktop, link);
+  const initial = store.read(job.id);
+  now += 5000;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).seq, initial.seq);
+  assert.equal(publicJob(store.read(job.id)).lastObservedAt, initial.lastObservedAt);
+  for (let interval = 2; interval <= 180; interval++) {
+    now += 5000;
+    await workOnce(store, desktop, link);
+  }
+  const active = store.read(job.id);
+  assert.equal(active.seq - initial.seq, 30);
+  assert.equal(active.state, 'running');
+  assert.equal(active.reconcileDeadline, null);
+  assert.equal(active.lastObservedAt - initial.lastObservedAt, 15 * 60000);
+  assert.equal(publicJob(active).observationState, 'ok');
+
+  observed = 'offline';
+  for (const delay of [4000, 8000, 15000, 30000, 30000, 30000, 30000]) {
+    await workOnce(store, desktop, link);
+    const unavailable = store.read(job.id);
+    assert.equal(unavailable.state, 'running');
+    assert.equal(unavailable.reconcileDeadline, null);
+    assert.equal(unavailable.idleDeadline, null);
+    assert.equal(unavailable.retryAt, now + delay);
+    assert.equal(publicJob(unavailable).observationState, 'unavailable');
+    assert.equal(unavailable.lastObservedAt, active.lastObservedAt);
+    assert.equal(unavailable.workerDiagnostic.code, 'RELAY_TIMEOUT');
+    const attemptedReads = reads;
+    await workOnce(store, desktop, link);
+    assert.equal(reads, attemptedReads);
+    now += delay;
+  }
+  assert.ok(now - active.lastObservedAt > 120000);
+  observed = 'needs_input';
+  await workOnce(store, desktop, link);
+  const recovered = store.read(job.id);
+  assert.equal(recovered.state, 'needs_input');
+  assert.equal(recovered.lastObservedAt, now);
+  assert.equal(recovered.observationState, 'ok');
+  assert.equal(recovered.workerDiagnostic, null);
+  observed = 'offline';
+  now++;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).retryAt, now + 4000);
+  observed = 'completed';
+  now += 4000;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).state, 'completed');
+  assert.equal(store.read(job.id).result, 'finished');
+});
+
+test('a bound job needs a fresh idle grace after a failed observation', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const job = store.submit(request('antigravity', { chatId: randomUUID() }, 'inline'));
+  store.update(job, 'accepted');
+  let idle = true;
+  const desktop = { validateLink: async () => {}, async observe() {
+    if (!idle) throw new Error('read failed');
+    return { idle: true };
+  } };
+  await workOnce(store, desktop, link);
+  now = store.read(job.id).idleDeadline;
+  idle = false;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).state, 'accepted');
+  assert.equal(store.read(job.id).idleDeadline, null);
+  now += 4000;
+  idle = true;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).idleDeadline, now + 15000);
+  now += 15000;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).state, 'unverified');
+});
+
+test('an unloaded Codex chat gives a bound turn an idle grace without masking its terminal result', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const store = openStore(':memory:');
+  t.after(() => store.close());
+  const target = { chatId: randomUUID() };
+  const job = store.submit(request('antigravity', target, 'inline'));
+  let turn = { id: randomUUID(), status: 'inProgress', items: [] };
+  let status = 'notLoaded';
+  store.update(job, 'running', { nativeTurnId: turn.id });
+  const desktop = await codexDesktop((operation, args) => {
+    assert.equal(operation, 'read_thread');
+    assert.equal(args.threadId, target.chatId);
+    return { thread: codexThread(target.chatId, { type: status }), turns: [turn] };
+  });
+
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).idleDeadline, now + 15000);
+  now += 1000;
+  status = 'active';
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).idleDeadline, null);
+
+  status = 'notLoaded';
+  await workOnce(store, desktop, link);
+  now += 14999;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).state, 'running');
+  now++;
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(job.id).state, 'unverified');
+
+  const next = store.submit(request('antigravity', target, 'inline'));
+  const claimed = store.update(next, 'dispatching');
+  assert.equal(claimed.state, 'dispatching');
+  turn = finalTurn(randomUUID(), 'result on disk');
+  store.update(claimed, 'accepted', { nativeTurnId: turn.id });
+  await workOnce(store, desktop, link);
+  assert.equal(store.read(next.id).state, 'completed');
+  assert.equal(store.read(next.id).result, 'result on disk');
+});
+
+test('two link workers share a database claim for dispatches and result notifications', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const fixture = databaseFixture(t);
+  const firstStore = fixture.open();
+  const secondStore = fixture.open();
+  const otherLink = { ...link, id: 'second-pair' };
+  firstStore.addLink(link);
+  secondStore.addLink(otherLink);
+  const target = { chatId: randomUUID() };
+  const first = firstStore.submit(request('antigravity', target, 'inline'));
+  const notification = secondStore.submit({ ...request('codex', { chatId: randomUUID() }), linkId: otherLink.id,
+    origin: { provider: 'codex', id: target.chatId } });
+  secondStore.update(notification, 'completed', { returnState: 'pending' });
+  const next = secondStore.submit({ ...request('antigravity', { chatId: target.chatId.toUpperCase() }, 'inline'), linkId: otherLink.id });
+  const sending = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const sends = [];
+  const desktop = {
+    validateLink: async () => {},
+    async send(_link, _provider, chat, prompt) {
+      sends.push(prompt.split('\n')[0]);
+      if (prompt.startsWith(taskMarker(first.id))) {
+        sending.resolve();
+        await reply.promise;
+      }
+      return { chatId: chat.chatId, nativeTurnId: randomUUID() };
+    },
+    async observe() { return { outcome: { state: 'completed' } }; }
+  };
+  const firstPass = workOnce(firstStore, desktop, link);
+  await sending.promise;
+  try {
+    await workOnce(secondStore, desktop, otherLink);
+    assert.deepEqual(sends, [taskMarker(first.id)]);
+    assert.equal(secondStore.read(next.id).state, 'queued');
+    assert.equal(secondStore.read(notification.id).returnState, 'pending');
+    assert.equal(secondStore.read(notification.id).retryAt, now + 4000);
+  } finally { reply.resolve(); await firstPass; }
+
+  await workOnce(firstStore, desktop, link);
+  now += 4000;
+  await workOnce(secondStore, desktop, otherLink);
+  assert.deepEqual(sends, [taskMarker(first.id), returnMarker(notification.id)]);
+  assert.equal(secondStore.read(next.id).state, 'queued');
+  await workOnce(secondStore, desktop, otherLink);
+  assert.equal(secondStore.read(notification.id).returnState, 'delivered');
+  now += 4000;
+  await workOnce(secondStore, desktop, otherLink);
+  assert.deepEqual(sends, [taskMarker(first.id), returnMarker(notification.id), taskMarker(next.id)]);
+  assert.equal(secondStore.read(next.id).state, 'accepted');
+});
+
+test('legacy migration backfills all in-flight dispatch and notification claims, including collisions', t => {
+  const fixture = databaseFixture(t);
+  const legacy = new DatabaseSync(fixture.file);
+  const remoteLink = { ...link, codex: { ...link.codex, hostId: 'remote-wsl:Ubuntu' } };
+  const remoteLink2 = { ...remoteLink, id: 'other-ubuntu-pair' };
+  const target = { chatId: randomUUID() };
+  const inflight = request('antigravity', target, 'inline');
+  const returning = { ...request('codex', { chatId: randomUUID() }), linkId: remoteLink2.id,
+    origin: { provider: 'codex', id: target.chatId } };
+  const first = randomUUID();
+  const second = randomUUID();
+  try {
+    legacy.exec(`CREATE TABLE links (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE jobs (id TEXT PRIMARY KEY, link TEXT NOT NULL, origin TEXT NOT NULL, request TEXT NOT NULL,
+        state TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(link, origin, request));`);
+    const addLink = legacy.prepare('INSERT INTO links VALUES (?, ?)');
+    for (const pair of [remoteLink, remoteLink2]) addLink.run(pair.id, JSON.stringify(pair));
+    const addJob = legacy.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?, ?, 3, ?)');
+    for (const [id, input, state, changes] of [[first, inflight, 'running', { nativeTurnId: 'live-turn', returnState: 'not_started' }],
+      [second, returning, 'completed', { returnState: 'unknown' }]]) {
+      const fingerprint = digest([input.target, input.prompt, input.returnMode, input.account]);
+      addJob.run(id, input.linkId, input.origin.provider + ':' + input.origin.id, input.requestId, state,
+        JSON.stringify({ ...input, ...changes, fingerprint }));
+    }
+  } finally { legacy.close(); }
+
+  const store = fixture.open();
+  assert.equal(store.existingRequest(inflight).id, first);
+  assert.equal(store.read(first).seq, 3);
+  const queued = store.submit({ ...request('antigravity', target, 'inline'), linkId: remoteLink2.id });
+  assert.equal(store.update(queued, 'dispatching'), null);
+  store.update(store.read(first), 'completed');
+  const reopened = fixture.open();
+  assert.equal(reopened.update(queued, 'dispatching'), null);
+  reopened.update(reopened.read(second), 'completed', { returnState: 'delivered' });
+  assert.equal(store.update(queued, 'dispatching').state, 'dispatching');
 });
 
 test('delayed return confirmation uses a grace window and never resends an uncertain receipt', async t => {

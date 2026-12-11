@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { directory } from '../src/config.mjs';
+import { directory, folderUris, workspaceFolder } from '../src/config.mjs';
 import { createDesktop } from '../src/desktop.mjs';
 import { openStore } from '../src/store.mjs';
 import { antigravityBaseline, antigravityPage, observeAntigravityLog, returnMarker, taskMarker } from '../src/transcript.mjs';
@@ -44,16 +44,16 @@ function transcriptFixture(folder) {
   return { home, ag, id, file };
 }
 
-async function antigravityDesktop({ home, ag, id }, transcriptBytes, hiddenChats = 0) {
+async function antigravityDesktop({ home, ag, id, workspacePaths = [here.path], projectId = link.antigravity.projectId }, transcriptBytes, hiddenChats = 0) {
   const summary = new DatabaseSync(path.join(ag, 'conversation_summaries.db'));
   summary.exec(`CREATE TABLE conversation_summaries (
     conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, source, app_data_dir, last_modified_time
   )`);
   const insert = summary.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)');
-  const workspace = JSON.stringify([pathToFileURL(here.path).href]);
-  insert.run(id, 'isolated chat', workspace, link.antigravity.projectId, idleStatus, 0, 0, 'DESKTOP', 'antigravity', 1);
+  const workspace = JSON.stringify(workspacePaths.map(folder => pathToFileURL(folder).href));
+  insert.run(id, 'isolated chat', workspace, projectId, idleStatus, 0, 0, 'DESKTOP', 'antigravity', 1);
   for (let i = 0; i < hiddenChats; ++i) {
-    insert.run(randomUUID(), 'filtered chat', workspace, link.antigravity.projectId, idleStatus, 0, 1, 'DESKTOP', 'antigravity', 0);
+    insert.run(randomUUID(), 'filtered chat', workspace, projectId, idleStatus, 0, 1, 'DESKTOP', 'antigravity', 0);
   }
   summary.close();
   const ancestry = [{ pid, parentPid: parent, processStart: '200' }, { pid: parent, parentPid: 0, processStart: '100' }];
@@ -80,6 +80,112 @@ test('Antigravity list reports the raw window limit and a missing transcript exp
   await assert.rejects(desktop.read(link, 'antigravity', fixture.id, 'test-account'), {
     code: 'HISTORY_UNAVAILABLE', message: /older.*local transcript.*Antigravity generates one/i
   });
+});
+
+test('a deleted Antigravity workspace folder permits pairing and only matches recorded source metadata', async t => {
+  const folder = isolatedDirectory(t);
+  const shared = path.join(folder, 'shared');
+  const extra = path.join(folder, 'extra');
+  const deleted = path.join(folder, '赋安机器狗');
+  for (const workspace of [shared, extra, deleted]) mkdirSync(workspace);
+  rmdirSync(deleted);
+
+  const fixture = transcriptFixture(folder);
+  const projectId = randomUUID();
+  const codexProjectId = randomUUID();
+  const workspacePaths = [shared, deleted, extra];
+  const agProjectsDir = path.join(fixture.home, '.gemini', 'config', 'projects');
+  mkdirSync(agProjectsDir, { recursive: true });
+  writeFileSync(path.join(agProjectsDir, projectId + '.json'), JSON.stringify({ id: projectId, name: 'Antigravity fixture',
+    projectResources: { resources: workspacePaths.map(value => ({ folderUri: pathToFileURL(value).href })) } }));
+  const desktop = await antigravityDesktop({ ...fixture, workspacePaths, projectId });
+  writeFileSync(fixture.file, line(user(0, 'saved input')));
+
+  const upstream = path.join(folder, 'upstream');
+  mkdirSync(path.join(upstream, 'src'), { recursive: true });
+  writeFileSync(path.join(upstream, 'package.json'), '{"version":"2.7.8"}');
+  const nativeProject = { projectId: codexProjectId, label: 'Codex fixture', hostId: 'local', projectKind: 'local', path: shared };
+  const modules = {
+    'native-relay': `export function desktopTaskSocketPath() {} export function accountRelaySocketPath() {}
+      export class NativeDesktopRelay { async requestDesktop(op) {
+        if (op === 'list_projects') return { result: { projects: [${JSON.stringify(nativeProject)}] } };
+        if (op === 'list_threads') return { result: { threads: [] } };
+        throw new Error('Unexpected operation ' + op);
+      } }`,
+    'native-creation-receipts': 'export function creationRequestHash() {}',
+    'bridge-account-context': `export function readBridgeAccounts() {} export function assertAccountIdentity() {}
+      export function requireBridgeAccounts() { return { codex: 'test-account' }; }`,
+    'codex-sender-context': 'export function readCodexSenderContext() {} export function resolveCodexSenderContext() {}',
+    'antigravity-sender-context': `import { readFile } from 'node:fs/promises';
+      export async function readAntigravityConfigurationJson(file) { return JSON.parse(await readFile(file, 'utf8')); }`,
+    'claude-sender-context': 'export function readProcessAncestry() {}'
+  };
+  for (const [name, content] of Object.entries(modules)) writeFileSync(path.join(upstream, 'src', name + '.mjs'), content);
+  const cli = (...args) => spawnSync(process.execPath, [main, ...args], { encoding: 'utf8', windowsHide: true,
+    env: { ...process.env, USERPROFILE: fixture.home, HOME: fixture.home, WSL_DISTRO_NAME: '',
+      PROJECT_BRIDGE_UPSTREAM: upstream, PROJECT_BRIDGE_STATE: path.join(folder, 'state') } });
+  const pair = cli('pair', 'multi-root', codexProjectId, projectId, shared);
+  assert.equal(pair.status, 0, pair.stderr);
+  const paired = JSON.parse(pair.stdout).link;
+  assert.deepEqual(paired.root, directory(shared));
+  const shortcut = cli('pair', 'multi-root', shared);
+  assert.equal(shortcut.status, 0, shortcut.stderr);
+  assert.deepEqual(JSON.parse(shortcut.stdout).link, paired);
+  const unmatched = cli('pair', 'unmatched', extra);
+  assert.equal(unmatched.status, 1);
+  assert.deepEqual(JSON.parse(unmatched.stderr).roots, [directory(extra).path]);
+  assert.equal(JSON.parse(unmatched.stderr).code, 'PROJECT_MATCH_NOT_FOUND');
+  const duplicateProjectId = randomUUID();
+  writeFileSync(path.join(agProjectsDir, duplicateProjectId + '.json'), JSON.stringify({ id: duplicateProjectId,
+    projectResources: { resources: [{ folderUri: pathToFileURL(shared).href }] } }));
+  const ambiguous = cli('pair', 'ambiguous', shared);
+  assert.equal(ambiguous.status, 1);
+  const ambiguity = JSON.parse(ambiguous.stderr);
+  assert.equal(ambiguity.code, 'PROJECT_MATCH_AMBIGUOUS');
+  assert.deepEqual(new Set(ambiguity.candidates.map(candidate => candidate.antigravityProjectId)), new Set([projectId, duplicateProjectId]));
+  const explicit = cli('pair', 'explicit', codexProjectId, projectId, shared);
+  assert.equal(explicit.status, 0, explicit.stderr);
+  const probe = cli('probe', paired.id);
+  assert.equal(probe.status, 0, probe.stderr);
+  const [chat] = JSON.parse(probe.stdout).chats.antigravity;
+  assert.equal(chat.id, fixture.id);
+  assert.deepEqual(chat.roots, [directory(shared).path, directory(extra).path].sort());
+
+  const meta = { 'antigravity.google/conversation_id': fixture.id, 'antigravity.google/workspace_paths': [shared, deleted + path.sep] };
+  assert.deepEqual(await desktop.source('antigravity', meta, paired, 'test-account'), {
+    provider: 'antigravity', id: fixture.id, resultTurn: false
+  });
+  assert.equal((await desktop.read(paired, 'antigravity', fixture.id, 'test-account')).chat.id, fixture.id);
+  await assert.rejects(desktop.source('antigravity', {
+    ...meta, 'antigravity.google/workspace_paths': [shared, path.join(folder, 'invented')]
+  }, paired, 'test-account'), { code: 'SENDER_UNVERIFIED' });
+  await assert.rejects(desktop.source('antigravity', {
+    ...meta, 'antigravity.google/workspace_paths': [extra, deleted]
+  }, paired, 'test-account'), { code: 'SENDER_UNVERIFIED' });
+
+  renameSync(shared, path.join(folder, 'original-shared'));
+  assert.deepEqual((await desktop.list(paired, 'antigravity', 'test-account')).chats, []);
+  await assert.rejects(desktop.source('antigravity', meta, paired, 'test-account'), { code: 'CHAT_OUT_OF_SCOPE' });
+  const missingRoot = cli('probe', paired.id);
+  assert.equal(missingRoot.status, 1);
+  assert.equal(JSON.parse(missingRoot.stderr).code, 'ENOENT');
+  mkdirSync(shared);
+  const replacedRoot = cli('probe', paired.id);
+  assert.equal(replacedRoot.status, 1);
+  assert.equal(JSON.parse(replacedRoot.stderr).code, 'PROJECT_SCOPE_CHANGED');
+});
+
+test('workspace parsing requires an existing directory and rejects malformed and non-directory entries', t => {
+  const folder = isolatedDirectory(t);
+  const uri = pathToFileURL(folder);
+  const file = path.join(folder, 'file.txt');
+  writeFileSync(file, 'fixture');
+  assert.throws(() => folderUris([pathToFileURL(path.join(folder, 'deleted'))]), { code: 'WORKSPACE_UNAVAILABLE' });
+  assert.throws(() => folderUris([uri, pathToFileURL(file)]), { code: 'INVALID_DIRECTORY' });
+  assert.throws(() => folderUris([uri, pathToFileURL(path.join(file, 'nested', 'missing'))]), { code: 'ENOTDIR' });
+  assert.throws(() => folderUris([uri, pathToFileURL(path.parse(folder).root)]), { code: 'INVALID_DIRECTORY' });
+  assert.throws(() => folderUris([uri, 'https://example.test/workspace']), { code: 'ERR_INVALID_URL_SCHEME' });
+  assert.throws(() => workspaceFolder('relative/workspace'), { code: 'INVALID_DIRECTORY' });
 });
 
 function jobRequest(provider, id, returnMode = 'inline') {

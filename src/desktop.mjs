@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { assertChatScope, codexChatLimit, codexChatWindowReached, directory, error, folderUris, must, sharedFolder, UUID, wslHost } from './config.mjs';
+import { assertChatScope, codexChatLimit, codexChatWindowReached, digest, directory, error, folderUris, must, sharedFolder, UUID, workspaceFolder, workspaceUris, wslHost } from './config.mjs';
 import { antigravityBaseline, antigravityLastInput, antigravityPage, codexResult, codexUserText, isReturn, observeAntigravityLog } from './transcript.mjs';
 import { upstream } from './upstream.mjs';
 import { antigravityLinuxParent, conversationApi, inferWslTransport } from './wsl.mjs';
@@ -25,6 +26,25 @@ function boundedChat(row) {
   return { id: row.id, title: row.title, projectId: row.projectId, status: row.status, roots: row.roots };
 }
 
+function selectProject(matches, roots, candidates, missingMessage) {
+  if (matches.length === 1) return matches[0];
+  const fault = matches.length === 0
+    ? { code: 'PROJECT_MATCH_NOT_FOUND', message: missingMessage, details: { roots } }
+    : { code: 'PROJECT_MATCH_AMBIGUOUS', message: 'Several projects match the shared folder', details: { candidates } };
+  throw Object.assign(error(fault.code, fault.message, 'not_sent'), fault.details);
+}
+
+function makeLink(id, root, codex, antigravityProjectId) {
+  const codexIdentity = { projectId: codex.projectId, hostId: codex.hostId };
+  const savedPath = codex.projectKind === 'remote' && codex.path !== root.path ? { savedPath: codex.path } : {};
+  const link = { id, root, codex: { ...codexIdentity, ...savedPath }, antigravity: { projectId: antigravityProjectId } };
+  if (id !== undefined) return link;
+  return { ...link, id: `auto-${digest([root, codexIdentity, link.antigravity]).slice(0, 16)}`, dynamic: true };
+}
+
+const projectCandidate = (root, codex, antigravityProjectId) => ({ root: root.path, codexProjectId: codex.projectId,
+  codexLabel: codex.label, antigravityProjectId });
+
 function codexReceipt(chatId, result) {
   const firstTurn = result?.firstTurn;
   const turnId = result?.turnId ?? firstTurn?.id;
@@ -33,12 +53,31 @@ function codexReceipt(chatId, result) {
   return { chatId, status: firstTurn?.status ?? result?.status, ...(bound ? { nativeTurnId: turnId } : {}) };
 }
 
+function codexModelSettings({ model, effort }) {
+  return { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { thinking: effort }) };
+}
+
+function codexCreationArgs(link, target, prompt, options) {
+  return { prompt, title: target.title, target: { type: 'project', projectId: link.codex.projectId,
+    environment: { type: 'local' } }, ...codexModelSettings(options) };
+}
+
+function codexCreationReceipt(link, result) {
+  const chatId = result?.threadId;
+  if (!UUID.test(chatId) || result.hostId !== link.codex.hostId || result.status === 'outcome-unknown' ||
+      result.firstTurn?.status === 'outcome-unknown' || result.success === false || result.isError === true) {
+    throw error('CODEX_CREATION_UNKNOWN', 'The relay did not confirm native chat creation', 'unknown');
+  }
+  return codexReceipt(chatId, result);
+}
+
 export function summarizeAntigravityRows(rows) {
   return rows.flatMap(row => {
     if (!UUID.test(row.conversation_id) || !UUID.test(row.project_id) || row.killed || skippedSources.has(row.source)) return [];
-    let roots;
-    try { roots = folderUris(row.workspace_uris); } catch { return []; }
-    return [{ id: row.conversation_id, title: row.title, projectId: row.project_id, roots, status: row.not_fully_idle ? 'busy' : row.status }];
+    let workspace;
+    try { workspace = workspaceUris(row.workspace_uris); } catch { return []; }
+    return [{ id: row.conversation_id, title: row.title, projectId: row.project_id, roots: workspace.roots,
+      ...(workspace.missingRoots.length ? { missingRoots: workspace.missingRoots } : {}), status: row.not_fully_idle ? 'busy' : row.status }];
   });
 }
 
@@ -111,9 +150,12 @@ ${includePaths
 
 export async function createDesktop({ home = homedir(), modules, sidecarGuard, remoteDispatch = inferWslTransport(),
   run = execute, transcriptBytes } = {}) {
-  const { native, accounts, codexSender, agConfig, processEvidence } = modules ?? await upstream().desktop();
+  const { native, creationReceipts, accounts, codexSender, agConfig, processEvidence } = modules ?? await upstream().desktop();
   const relay = new native.NativeDesktopRelay({ socketPath: native.desktopTaskSocketPath(), accountSocketPath: native.accountRelaySocketPath() });
   const agHome = path.join(home, '.gemini');
+  const agProjectDirectory = path.join(agHome, 'config', 'projects');
+  const hostId = remoteDispatch ? wslHost : 'local';
+  const projectKind = remoteDispatch ? 'remote' : 'local';
   const confirmAgProcess = remoteDispatch ? () => antigravityLinuxParent(home)
     : createWindowsProcessGuard(options => processEvidence.readProcessAncestry(options), { run });
 
@@ -121,27 +163,83 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
   async function dispatch(operation, args, fingerprint = account(), options = {}) {
     const identity = { codex: fingerprint };
     const recheck = () => accounts.assertAccountIdentity(identity);
+    const verifyReply = result => {
+      try { recheck(); }
+      catch (exception) {
+        if (['create_thread', 'send_message_to_thread'].includes(operation)) {
+          throw error(exception.code, 'The Codex account could not be reverified after dispatch', 'unknown');
+        }
+        throw exception;
+      }
+      return result;
+    };
     recheck();
     if (remoteDispatch) {
       await options.check?.();
-      const result = await remoteDispatch(operation, args, fingerprint, options);
-      recheck();
-      return result;
+      return verifyReply(await remoteDispatch(operation, args, fingerprint, options));
     }
     const response = await relay.requestDesktop(operation, args, {
       timeoutMs: options.timeoutMs ?? 10000, accountContext: identity, creationReceiptId: options.receiptId,
       beforeSend: async () => { recheck(); await options.check?.(); recheck(); }
     });
-    recheck();
-    return response.result;
+    return verifyReply(response.result);
   }
 
   async function agProject(id) {
     must(projectIdPattern.test(id), 'INVALID_PROJECT', 'An Antigravity project ID is required');
-    const project = await agConfig.readAntigravityConfigurationJson(path.join(agHome, 'config', 'projects', `${id}.json`));
+    const project = await agConfig.readAntigravityConfigurationJson(path.join(agProjectDirectory, `${id}.json`));
     must(project.id === id, 'PROJECT_SCOPE_CHANGED', 'Antigravity project identity changed');
     const uris = (project.projectResources?.resources ?? []).map(resource => resource.folderUri ?? resource.gitFolder?.folderUri).filter(Boolean);
-    return { id, title: project.name, roots: uris.length ? folderUris(uris) : [] };
+    const sidecarId = project.sidecar?.sidecarId;
+    const generatedSidecar = typeof sidecarId === 'string' && project.name === sidecarId;
+    return { id, title: project.name, roots: uris.length ? folderUris(uris) : [], generatedSidecar };
+  }
+
+  const projects = fingerprint => dispatch('list_projects', {}, fingerprint);
+  const onHost = row => row.hostId === hostId && row.projectKind === projectKind;
+
+  async function matchingCodexProjects(roots, fingerprint, projectId) {
+    const identities = new Map(roots.map(root => [root.path, root.identity]));
+    const inventory = await projects(fingerprint);
+    return (inventory.projects ?? []).flatMap(codex => {
+      if (!onHost(codex) || !UUID.test(codex.projectId) || (projectId && codex.projectId !== projectId)) return [];
+      try {
+        const root = directory(codex.path);
+        return identities.get(root.path) === root.identity ? [{ root, codex }] : [];
+      } catch (exception) {
+        if (!['ENOENT', 'ENOTDIR', 'INVALID_DIRECTORY'].includes(exception.code)) throw exception;
+        return [];
+      }
+    });
+  }
+
+  async function matchingAgProjects(root) {
+    let entries;
+    try { entries = await readdir(agProjectDirectory, { withFileTypes: true }); }
+    catch (exception) {
+      if (exception.code === 'ENOENT') return [];
+      throw exception;
+    }
+    const matches = [];
+    for (const entry of entries) {
+      const id = path.basename(entry.name, '.json');
+      if (!entry.isFile() || entry.name !== `${id}.json` || !UUID.test(id)) continue;
+      try {
+        const project = await agProject(id);
+        if (!project.generatedSidecar && project.roots.includes(root.path)) matches.push(project);
+      } catch (exception) {
+        if (!['ENOENT', 'WORKSPACE_UNAVAILABLE'].includes(exception.code)) throw exception;
+      }
+    }
+    return matches;
+  }
+
+  async function matchPair(root, fingerprint, { id, codexProjectId } = {}) {
+    const [codexMatches, agMatches] = await Promise.all([matchingCodexProjects([root], fingerprint, codexProjectId), matchingAgProjects(root)]);
+    const matches = codexMatches.flatMap(({ codex }) => agMatches.map(ag => ({ codex, ag })));
+    const { codex, ag } = selectProject(matches, [root.path], matches.map(match => projectCandidate(root, match.codex, match.ag.id)),
+      'Both desktops must have a saved project for the shared folder');
+    return makeLink(id, root, codex, ag.id);
   }
 
   function agRows(filter, value, limit) {
@@ -155,9 +253,9 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
   }
 
   async function validateLink(link, fingerprint = account()) {
-    must(link.codex.hostId === (remoteDispatch ? wslHost : 'local'), 'HOST_MISMATCH', 'The project link belongs to a different host');
+    must(link.codex.hostId === hostId, 'HOST_MISMATCH', 'The project link belongs to a different host');
     const [codex, antigravity] = await Promise.all([dispatch('list_projects', {}, fingerprint, { link }), agProject(link.antigravity.projectId)]);
-    const matches = (codex.projects ?? []).filter(row => row.projectId === link.codex.projectId && row.hostId === link.codex.hostId && row.projectKind === (remoteDispatch ? 'remote' : 'local'));
+    const matches = (codex.projects ?? []).filter(row => row.projectId === link.codex.projectId && onHost(row));
     must(matches.length === 1, 'PROJECT_SCOPE_CHANGED', 'The saved Codex project is missing or ambiguous');
     const root = sharedFolder(link.root.path, [directory(matches[0].path).path], antigravity.roots);
     must(root.identity === link.root.identity, 'PROJECT_SCOPE_CHANGED', 'The original shared directory was replaced');
@@ -166,35 +264,52 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
 
   function agChat(link, id) { return assertChatScope(link, 'antigravity', agRows('id', id, 2).rows[0]); }
 
-  async function codexChat(link, id, fingerprint, options = {}) {
+  async function readCodexThread(link, id, fingerprint, options = {}) {
     const nativeChat = await dispatch('read_thread', { threadId: id, ...(remoteDispatch ? {} : { hostId: 'local' }), turnLimit: options.limit ?? 1,
-      includeOutputs: true, maxOutputCharsPerItem: 16000, ...(options.cursor ? { cursor: options.cursor } : {}) }, fingerprint, { link });
+      includeOutputs: options.includeOutputs ?? true, maxOutputCharsPerItem: 16000, ...(options.cursor ? { cursor: options.cursor } : {}) }, fingerprint, { link });
     const row = nativeChat?.thread;
-    must(row?.id === id && row.kind === 'codex' && row.hostId === link.codex.hostId && typeof row.cwd === 'string', 'CHAT_OUT_OF_SCOPE', 'An exact Codex Desktop chat on the paired host is required');
+    must(row?.id === id && row.kind === 'codex' && row.hostId === (link?.codex.hostId ?? hostId) && typeof row.cwd === 'string',
+      'CHAT_OUT_OF_SCOPE', 'An exact Codex Desktop chat on this host is required');
+    return nativeChat;
+  }
+
+  async function codexChat(link, id, fingerprint, options) {
+    const nativeChat = await readCodexThread(link, id, fingerprint, options);
+    const row = nativeChat.thread;
     const record = { ...row, roots: [directory(row.cwd).path], projectId: row.projectId ?? link.codex.projectId };
     assertChatScope(link, 'codex', record);
     return { ...nativeChat, thread: record };
   }
 
-  async function source(provider, meta, link, fingerprint) {
-    if (provider === 'antigravity') {
-      await confirmAgProcess();
-      const id = meta?.['antigravity.google/conversation_id'];
-      const parent = meta?.['antigravity.google/parent_conversation_id'];
-      const root = meta?.['antigravity.google/root_conversation_id'];
-      must(typeof id === 'string' && UUID.test(id) && !parent && (!root || root === id), 'SENDER_UNVERIFIED', 'A root Antigravity Desktop chat is required');
-      const row = agChat(link, id);
-      const workspaces = meta['antigravity.google/workspace_paths'];
-      if (workspaces !== undefined) {
-        const paths = Array.isArray(workspaces) && workspaces.map(value => directory(value).path);
-        must(paths && paths.includes(link.root.path) && paths.every(value => row.roots.includes(value)), 'SENDER_UNVERIFIED', 'Antigravity workspace metadata did not match the current desktop chat');
-      }
-      let lastInput;
-      try { lastInput = antigravityLastInput(id, home, transcriptBytes); }
-      catch (exception) { if (exception.code !== 'HISTORY_UNAVAILABLE') throw exception; }
-      return { provider, id, resultTurn: typeof lastInput === 'string' && isReturn(lastInput) };
+  async function readAgSource(meta, link) {
+    await confirmAgProcess();
+    const id = meta?.['antigravity.google/conversation_id'];
+    const parent = meta?.['antigravity.google/parent_conversation_id'];
+    const root = meta?.['antigravity.google/root_conversation_id'];
+    must(typeof id === 'string' && UUID.test(id) && !parent && (!root || root === id), 'SENDER_UNVERIFIED', 'A root Antigravity Desktop chat is required');
+    const row = link ? agChat(link, id) : agRows('id', id, 2).rows[0];
+    must(row, 'SENDER_UNVERIFIED', 'The Antigravity chat has no verified workspace');
+    const workspaces = meta['antigravity.google/workspace_paths'];
+    let folders;
+    if (workspaces !== undefined) {
+      folders = Array.isArray(workspaces) && workspaces.map(workspaceFolder);
+      must(folders && folders.every(folder => folder.exists ? row.roots.includes(folder.path) : row.missingRoots?.includes(folder.path)),
+        'SENDER_UNVERIFIED', 'Antigravity workspace metadata did not match the current desktop chat');
     }
-    const inspect = id => codexChat(link, id, fingerprint);
+    return { row, folders };
+  }
+
+  function agOrigin({ row, folders }, link) {
+    must(!folders || folders.some(folder => folder.exists && folder.path === link.root.path),
+      'SENDER_UNVERIFIED', 'Antigravity workspace metadata did not include the shared folder');
+    let lastInput;
+    try { lastInput = antigravityLastInput(row.id, home, transcriptBytes); }
+    catch (exception) { if (exception.code !== 'HISTORY_UNAVAILABLE') throw exception; }
+    return { provider: 'antigravity', id: row.id, resultTurn: typeof lastInput === 'string' && isReturn(lastInput) };
+  }
+
+  async function readCodexSource(meta, link, fingerprint) {
+    const inspect = id => link ? codexChat(link, id, fingerprint) : readCodexThread(null, id, fingerprint, { includeOutputs: !remoteDispatch });
     if (remoteDispatch) {
       const initial = codexSender.readCodexSenderContext(meta);
       must(initial.status === 'verified' || initial.requiresDesktopEvidence === true, 'SENDER_UNVERIFIED', initial.reason ?? 'Ubuntu sender metadata could not be verified');
@@ -203,17 +318,59 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       const current = codexSender.readCodexSenderContext(meta);
       must((current.status === 'verified' || current.requiresDesktopEvidence === true) &&
         current.threadId === initial.threadId && current.turnId === initial.turnId &&
-        live.thread.hostId === link.codex.hostId && live.thread.status?.type === 'active' &&
+        live.thread.status?.type === 'active' &&
         turn?.id === initial.turnId && turn.status === 'inProgress', 'SENDER_UNVERIFIED', 'The native Ubuntu host did not confirm the exact active turn');
-      return { provider, id: initial.threadId, resultTurn: codexUserText(turn).some(isReturn) };
+      return { thread: live.thread, origin: { provider: 'codex', id: initial.threadId, resultTurn: codexUserText(turn).some(isReturn) } };
     }
     const identity = await codexSender.resolveCodexSenderContext(meta, { inspectDesktopTask: async id => {
       const data = await inspect(id);
       return { thread: data.thread, latestTurnId: data.turns?.[0]?.id };
     } });
-    must(identity.status === 'verified' && directory(identity.cwd).path === link.root.path, 'SENDER_UNVERIFIED', identity.reason ?? 'Codex sender could not be verified');
+    must(identity.status === 'verified' && (!link || directory(identity.cwd).path === link.root.path),
+      'SENDER_UNVERIFIED', identity.reason ?? 'Codex sender could not be verified');
     const state = await inspect(identity.threadId);
-    return { provider, id: identity.threadId, resultTurn: codexUserText(state.turns?.find(turn => turn.id === identity.turnId)).some(isReturn) };
+    if (!link) must(directory(identity.cwd).path === directory(state.thread.cwd).path,
+      'SENDER_UNVERIFIED', 'The native Codex chat workspace differs from the sender context');
+    return { thread: state.thread, origin: { provider: 'codex', id: identity.threadId,
+      resultTurn: codexUserText(state.turns?.find(turn => turn.id === identity.turnId)).some(isReturn) } };
+  }
+
+  async function source(provider, meta, link, fingerprint) {
+    if (provider === 'antigravity') return agOrigin(await readAgSource(meta, link), link);
+    return (await readCodexSource(meta, link, fingerprint)).origin;
+  }
+
+  function registeredMatch(links, roots, accepts) {
+    const matches = links.filter(link => link.codex.hostId === hostId && roots.includes(link.root.path) && accepts(link));
+    return matches.length ? selectProject(matches, roots, matches.map(link => ({ ...projectCandidate(link.root, link.codex,
+      link.antigravity.projectId), linkId: link.id }))) : null;
+  }
+
+  async function resolveSource(provider, meta, links, fingerprint, selected) {
+    if (provider === 'antigravity') {
+      const verified = await readAgSource(meta);
+      const { row, folders } = verified;
+      const activeRoots = folders ? [...new Set(folders.filter(folder => folder.exists).map(folder => folder.path))] : row.roots;
+      must(activeRoots.length > 0, 'SENDER_UNVERIFIED', 'The Antigravity chat has no active workspace folders');
+      const root = selected === undefined ? null : directory(selected);
+      must(!root || activeRoots.includes(root.path), 'CHAT_OUT_OF_SCOPE', 'The selected folder is outside the active Antigravity workspace');
+      const roots = root ? [root.path] : activeRoots;
+      let link = registeredMatch(links, roots, candidate => candidate.antigravity.projectId === row.projectId);
+      if (!link) {
+        const candidates = await matchingCodexProjects(root ? [root] : roots.map(directory), fingerprint);
+        const match = selectProject(candidates, roots, candidates.map(candidate => projectCandidate(candidate.root, candidate.codex, row.projectId)),
+          'Codex Desktop has no saved project for the Antigravity source folders');
+        link = makeLink(undefined, match.root, match.codex, row.projectId);
+      }
+      return { link, origin: agOrigin(verified, link) };
+    }
+    const { thread, origin } = await readCodexSource(meta, null, fingerprint);
+    const root = directory(thread.cwd);
+    must(selected === undefined || directory(selected).path === root.path, 'CHAT_OUT_OF_SCOPE', 'The selected folder differs from the source Codex workspace');
+    const registered = registeredMatch(links, [root.path], () => true);
+    if (registered) assertChatScope(registered, 'codex', { ...thread, roots: [root.path], projectId: thread.projectId ?? registered.codex.projectId });
+    const link = registered ?? await matchPair(root, fingerprint, { codexProjectId: thread.projectId });
+    return { link, origin: remoteDispatch ? await source(provider, meta, link, fingerprint) : origin };
   }
 
   async function validateSidecar(link) {
@@ -256,12 +413,11 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
   }
 
   return {
-    account, agProject, validateLink, source,
+    account, agProject, validateLink, source, resolveSource, matchPair, projects,
     transcriptBaseline(link, id) {
       agChat(link, id);
       return antigravityBaseline(id, home);
     },
-    projects: fingerprint => dispatch('list_projects', {}, fingerprint),
     async list(link, provider, fingerprint) {
       if (provider === 'antigravity') {
         const { rows, truncated } = agRows('project', link.antigravity.projectId, antigravityChatLimit);
@@ -287,7 +443,18 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       const chat = agChat(link, id);
       return { chat: boundedChat(chat), ...antigravityPage(id, home, { ...options, maxRecordBytes: transcriptBytes }) };
     },
-    async send(link, provider, target, prompt, fingerprint, receiptId = randomUUID()) {
+    creationRequestHash(link, target, prompt, options) {
+      return creationReceipts.creationRequestHash(codexCreationArgs(link, target, prompt, options));
+    },
+    async creationReceipt(link, receiptId, requestHash, fingerprint) {
+      const receipt = await dispatch('get_creation_receipt', { receiptId, requestHash }, fingerprint, { link });
+      if (receipt?.status !== 'completed') return receipt;
+      const binding = codexCreationReceipt(link, receipt.result);
+      // The Windows gateway has already scoped the returned chat for WSL callers.
+      if (!remoteDispatch) await codexChat(link, binding.chatId, fingerprint, { includeOutputs: false });
+      return { ...binding, status: 'completed' };
+    },
+    async send(link, provider, target, prompt, fingerprint, receiptId = randomUUID(), options = {}) {
       const check = () => validateLink(link, fingerprint);
       await check();
       if (provider === 'codex') {
@@ -298,7 +465,8 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
             must(['idle', 'notLoaded'].includes(thread.status?.type), 'TARGET_BUSY', 'The Codex target is busy');
           };
           await checkTarget();
-          const result = await dispatch('send_message_to_thread', { threadId: target.chatId, prompt }, fingerprint, { link, check: checkTarget, timeoutMs: 40000 });
+          const result = await dispatch('send_message_to_thread', { threadId: target.chatId, prompt, ...codexModelSettings(options) },
+            fingerprint, { link, check: checkTarget, timeoutMs: 40000 });
           if (result?.status === 'outcome-unknown' || result?.firstTurn?.status === 'outcome-unknown' ||
               result?.success === false || result?.isError === true ||
               (result?.threadId !== undefined && result.threadId !== target.chatId)) {
@@ -306,14 +474,9 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
           }
           return codexReceipt(target.chatId, result);
         }
-        const result = await dispatch('create_thread', { prompt, title: target.title, target: { type: 'project', projectId: link.codex.projectId,
-          environment: { type: 'local' } } }, fingerprint, { link, check, receiptId, timeoutMs: 45000 });
-        const chatId = result?.threadId;
-        if (!UUID.test(chatId) || result.hostId !== link.codex.hostId || result.status === 'outcome-unknown' ||
-            result.firstTurn?.status === 'outcome-unknown' || result.success === false || result.isError === true) {
-          throw error('CODEX_CREATION_UNKNOWN', 'The relay did not confirm native chat creation', 'unknown');
-        }
-        return codexReceipt(chatId, result);
+        const result = await dispatch('create_thread', codexCreationArgs(link, target, prompt, options),
+          fingerprint, { link, check, receiptId, timeoutMs: 45000 });
+        return codexCreationReceipt(link, result);
       }
       if (target.chatId) {
         await verifyAgNative(link, target.chatId);
@@ -346,7 +509,7 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
           cursor = page.page?.nextCursor;
         }
         const latest = data.turns?.[0];
-        const idle = data.thread.status?.type === 'idle';
+        const idle = ['idle', 'notLoaded'].includes(data.thread.status?.type);
         const active = Boolean(outcome?.state === 'running' && latest?.id === outcome.nativeTurnId &&
           latest.status === 'inProgress' && data.thread.status?.type === 'active');
         if (active && data.thread.status.activeFlags?.some(flag => ['waitingOnApproval', 'waitingOnUserInput'].includes(flag))) {

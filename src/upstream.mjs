@@ -7,6 +7,7 @@ import { error, must, wslHost } from './config.mjs';
 
 const contracts = {
   native: ['native-relay', ['NativeDesktopRelay', 'NativeDesktopRelay.prototype.requestDesktop', 'desktopTaskSocketPath', 'accountRelaySocketPath']],
+  creationReceipts: ['native-creation-receipts', ['creationRequestHash']],
   accounts: ['bridge-account-context', ['readBridgeAccounts', 'requireBridgeAccounts', 'assertAccountIdentity']],
   codexSender: ['codex-sender-context', ['readCodexSenderContext', 'resolveCodexSenderContext']],
   agConfig: ['antigravity-sender-context', ['readAntigravityConfigurationJson']],
@@ -78,7 +79,7 @@ export function upstream(root = defaultRoot()) {
   const dependency = (specifier, required) => checkedImport(specifier, () => dependencyUrl(specifier, fallback), required);
   return {
     relay: () => select(['native', 'accounts']),
-    desktop: () => select(['native', 'accounts', 'codexSender', 'agConfig', 'processEvidence']),
+    desktop: () => select(['native', 'creationReceipts', 'accounts', 'codexSender', 'agConfig', 'processEvidence']),
     sidecar: () => load('sidecar'),
     async mcp() {
       const [{ McpServer }, { StdioServerTransport }, { z }] = await Promise.all([

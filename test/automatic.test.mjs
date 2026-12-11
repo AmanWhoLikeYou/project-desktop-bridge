@@ -1,0 +1,445 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { defaultCodexEffort, defaultCodexModel, digest, directory, error } from '../src/config.mjs';
+import { createDesktop } from '../src/desktop.mjs';
+import { registerBridgeTools } from '../src/main.mjs';
+import { openStore } from '../src/store.mjs';
+import { returnMarker } from '../src/transcript.mjs';
+import { upstream } from '../src/upstream.mjs';
+import { submitJob, workOnce } from '../src/worker.mjs';
+
+const account = 'test-account';
+const { z } = await import('zod').catch(() => upstream().mcp());
+const resource = folder => ({ folderUri: pathToFileURL(folder).href });
+
+function mcpTools(provider, store, desktop, meta) {
+  const tools = new Map();
+  registerBridgeTools({ registerTool: (name, config, handler) => tools.set(name, { ...config, handler }) }, z, provider, store, desktop);
+  return {
+    tools,
+    async call(name, input) {
+      const { handler, inputSchema } = tools.get(`bridge_${name}`);
+      const response = await handler(z.object(inputSchema).parse(input), { _meta: meta });
+      return response.structuredContent;
+    }
+  };
+}
+
+async function fixture(t) {
+  const temp = realpathSync.native(tmpdir());
+  const home = mkdtempSync(path.join(temp, 'project-bridge-auto-'));
+  const connections = new Set();
+  t.after(() => {
+    for (const store of connections) store.close();
+    assert.equal(path.dirname(realpathSync.native(home)), temp);
+    rmSync(home, { recursive: true });
+  });
+  const agHome = path.join(home, '.gemini', 'antigravity');
+  const projectFolder = path.join(home, '.gemini', 'config', 'projects');
+  const primary = path.join(home, 'primary');
+  const secondary = path.join(home, 'secondary');
+  const outside = path.join(home, 'outside');
+  for (const folder of [agHome, projectFolder, primary, secondary, outside]) mkdirSync(folder, { recursive: true });
+  const root = directory(primary);
+  const codex = { projectId: randomUUID(), label: 'Codex primary', path: primary, hostId: 'local', projectKind: 'local' };
+  const alternate = { ...codex, projectId: randomUUID(), label: 'Codex secondary', path: secondary };
+  const ag = { projectId: randomUUID(), chatId: randomUUID() };
+  const native = { id: randomUUID(), kind: 'codex', hostId: codex.hostId, cwd: primary, projectId: codex.projectId, status: { type: 'idle' } };
+  const senderTurn = { id: randomUUID(), items: [] };
+  const agMeta = { 'antigravity.google/conversation_id': ag.chatId, 'antigravity.google/workspace_paths': [primary, secondary] };
+  const snapshots = new Map([[native.id, { thread: native, turns: [senderTurn] }]]);
+  const saveAgProject = (id, folders, settings = {}) => writeFileSync(path.join(projectFolder, `${id}.json`), JSON.stringify({
+    id, name: 'Antigravity fixture', projectResources: { resources: folders.map(resource) }, ...settings
+  }));
+  saveAgProject(ag.projectId, [primary, secondary]);
+  const summary = new DatabaseSync(path.join(agHome, 'conversation_summaries.db'));
+  summary.exec(`CREATE TABLE conversation_summaries (
+    conversation_id, title, workspace_uris, project_id, status, not_fully_idle, killed, source, app_data_dir, last_modified_time
+  )`);
+  summary.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?)').run(ag.chatId, 'Fixture chat',
+    JSON.stringify([primary, secondary].map(folder => resource(folder).folderUri)), ag.projectId,
+    'CASCADE_RUN_STATUS_IDLE', 0, 0, 'DESKTOP', 'antigravity', 1);
+  summary.close();
+  const transcript = path.join(agHome, 'brain', ag.chatId, '.system_generated', 'logs', 'transcript.jsonl');
+  mkdirSync(path.dirname(transcript), { recursive: true });
+  writeFileSync(transcript, JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'fixture text' }) + '\n');
+
+  const relay = { projects: [codex], operations: [], writes: [], create: null };
+  class NativeDesktopRelay {
+    async requestDesktop(operation, args, options) {
+      await options.beforeSend?.();
+      relay.operations.push(operation);
+      if (operation === 'list_projects') return { result: { projects: relay.projects } };
+      if (operation === 'list_threads') return { result: { threads: [...snapshots.values()].map(row => row.thread) } };
+      if (operation === 'read_thread') return { result: snapshots.get(args.threadId) };
+      if (operation !== 'create_thread') assert.fail(`Unexpected native operation ${operation}`);
+      relay.writes.push(args);
+      await relay.create?.();
+      const thread = { ...native, id: randomUUID(), status: { type: 'active' } };
+      const firstTurn = { id: randomUUID(), status: 'inProgress', items: [{ type: 'userMessage', content: [{ type: 'text', text: args.prompt }] }] };
+      snapshots.set(thread.id, { thread, turns: [firstTurn] });
+      return { result: { threadId: thread.id, hostId: thread.hostId, firstTurn } };
+    }
+  }
+  const pid = process.ppid;
+  const parent = pid + 1;
+  const ancestry = [{ pid, parentPid: parent, processStart: '200' }, { pid: parent, parentPid: 0, processStart: '100' }];
+  const live = [...ancestry, { pid: process.pid, processStart: '300' }];
+  const images = [
+    { ...ancestry[0], image: 'C:\\Antigravity\\resources\\bin\\language_server.exe' },
+    { ...ancestry[1], image: 'C:\\Antigravity\\antigravity.exe' }
+  ];
+  const modules = {
+    native: { NativeDesktopRelay, desktopTaskSocketPath() {}, accountRelaySocketPath() {} },
+    accounts: { readBridgeAccounts() {}, requireBridgeAccounts: () => ({ codex: account }), assertAccountIdentity() {} },
+    creationReceipts: { creationRequestHash: digest },
+    agConfig: { readAntigravityConfigurationJson: async file => JSON.parse(await readFile(file, 'utf8')) },
+    processEvidence: { readProcessAncestry: async () => ancestry },
+    codexSender: { resolveCodexSenderContext: async meta => meta?.codex === true
+      ? { status: 'verified', threadId: native.id, turnId: senderTurn.id, cwd: primary }
+      : { status: 'unavailable' } }
+  };
+  const desktop = await createDesktop({ home, modules, remoteDispatch: null, run: async () => ({ stdout: JSON.stringify({ live, images }) }) });
+  const storeFile = path.join(home, 'bridge.sqlite');
+  const open = () => {
+    const store = openStore(storeFile);
+    connections.add(store);
+    return store;
+  };
+  const close = store => { connections.delete(store); store.close(); };
+  const registered = { id: 'paired', root, codex: { projectId: codex.projectId, hostId: 'local' }, antigravity: { projectId: ag.projectId } };
+  return { home, root, primary, secondary, outside, codex, alternate, ag, agMeta, senderTurn, desktop, relay, snapshots, saveAgProject,
+    registered, open, close };
+}
+
+const task = () => ({ target: { title: 'Bridge test' }, prompt: 'Return the receipt', requestId: randomUUID() });
+
+test('Antigravity matches physical directories, prefers same-host registered links, and returns scoped candidates', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  const { call } = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  const resolve = (links = [], root) => f.desktop.resolveSource('antigravity', f.agMeta, links, account, root);
+  assert.deepEqual((await resolve([f.registered])).link, f.registered);
+  assert.deepEqual(f.relay.operations, []);
+  const foreign = { ...f.registered, codex: { ...f.registered.codex, hostId: 'remote-wsl:Other' } };
+  const alias = path.join(f.home, 'primary-alias');
+  symlinkSync(f.primary, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  f.relay.projects = [{ ...f.codex, path: alias }, { ...f.alternate, projectKind: 'remote' }, { ...f.alternate, hostId: foreign.codex.hostId }];
+  const automatic = (await resolve([foreign])).link;
+  assert.match(automatic.id, /^auto-[a-f0-9]{16}$/);
+  assert.equal(automatic.dynamic, true);
+  assert.deepEqual(automatic.root, f.root);
+  assert.deepEqual((await resolve([], alias)).link, automatic);
+  assert.deepEqual((await call('list_chats', {})).chats.map(chat => chat.projectId), [f.codex.projectId]);
+
+  f.relay.projects = [];
+  assert.deepEqual(await call('list_chats', {}), { code: 'PROJECT_MATCH_NOT_FOUND',
+    message: 'Codex Desktop has no saved project for the Antigravity source folders', roots: [f.root.path, directory(f.secondary).path] });
+  f.relay.projects = [f.codex, f.alternate];
+  const ambiguous = await call('list_chats', {});
+  assert.equal(ambiguous.code, 'PROJECT_MATCH_AMBIGUOUS');
+  assert.deepEqual(ambiguous.candidates, f.relay.projects.map(row => ({ root: directory(row.path).path, codexProjectId: row.projectId,
+    codexLabel: row.label, antigravityProjectId: f.ag.projectId })));
+  const alternateLink = (await resolve([], f.secondary)).link;
+  assert.equal(alternateLink.codex.projectId, f.alternate.projectId);
+  assert.equal((await call('list_chats', { root: f.outside })).code, 'CHAT_OUT_OF_SCOPE');
+  await assert.rejects(f.desktop.resolveSource('antigravity', { ...f.agMeta, 'antigravity.google/workspace_paths': [f.outside] }, [], account),
+    { code: 'SENDER_UNVERIFIED' });
+
+  store.addLink(f.registered);
+  store.addLink({ ...alternateLink, id: 'alternate', dynamic: undefined });
+  assert.deepEqual((await call('list_chats', {})).candidates.map(candidate => candidate.linkId).sort(), ['alternate', 'paired']);
+  assert.deepEqual((await call('list_chats', { linkId: f.registered.id, root: f.outside })).chats.map(chat => chat.projectId), [f.codex.projectId]);
+  assert.equal((await call('list_chats', { linkId: 'unknown' })).code, 'LINK_NOT_FOUND');
+  assert.equal((await call('submit', { ...task(), root: f.primary })).code, 'WORKER_UNAVAILABLE');
+  store.heartbeat(f.registered.id);
+  const queued = await call('submit', { ...task(), root: f.primary });
+  assert.equal(queued.state, 'queued');
+  assert.equal(store.read(queued.jobId).linkId, f.registered.id);
+  assert.equal(store.read(queued.jobId).model, defaultCodexModel);
+  assert.equal(f.relay.writes.length, 0);
+});
+
+test('Antigravity automatic matching only uses active folders from the sender metadata when supplied', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  const workspacePaths = 'antigravity.google/workspace_paths';
+  const meta = { ...f.agMeta, [workspacePaths]: [f.primary] };
+  const { call } = mcpTools('antigravity', store, f.desktop, meta);
+  f.relay.projects = [f.codex, f.alternate];
+  assert.deepEqual((await call('list_chats', {})).chats.map(chat => chat.projectId), [f.codex.projectId]);
+
+  const secondary = await f.desktop.matchPair(directory(f.secondary), account, { id: 'secondary' });
+  store.addLink(secondary);
+  assert.equal((await f.desktop.resolveSource('antigravity', meta, store.links(), account)).link.dynamic, true);
+  assert.equal((await call('list_chats', { root: f.secondary })).code, 'CHAT_OUT_OF_SCOPE');
+
+  store.addLink(f.registered);
+  assert.deepEqual((await f.desktop.resolveSource('antigravity', meta, store.links(), account)).link, f.registered);
+  const empty = mcpTools('antigravity', store, f.desktop, { ...f.agMeta, [workspacePaths]: [] });
+  assert.equal((await empty.call('list_chats', {})).code, 'SENDER_UNVERIFIED');
+  f.relay.projects = [f.alternate];
+  await assert.rejects(f.desktop.resolveSource('antigravity', meta, [secondary], account), {
+    code: 'PROJECT_MATCH_NOT_FOUND', roots: [f.root.path]
+  });
+});
+
+test('two-argument pair discovery returns a repeatable registered link and reports ambiguous or missing projects', async t => {
+  const f = await fixture(t);
+  const match = () => f.desktop.matchPair(f.root, account, { id: f.registered.id });
+  const automatic = await match();
+  assert.deepEqual(automatic, f.registered);
+  assert.equal(Object.hasOwn(automatic, 'dynamic'), false);
+  assert.deepEqual(await match(), automatic);
+
+  const duplicate = randomUUID();
+  f.saveAgProject(duplicate, [f.primary]);
+  await assert.rejects(match, exception => {
+    assert.equal(exception.code, 'PROJECT_MATCH_AMBIGUOUS');
+    assert.deepEqual(new Set(exception.candidates.map(candidate => candidate.antigravityProjectId)), new Set([duplicate, f.ag.projectId]));
+    return true;
+  });
+
+  f.relay.projects = [];
+  await assert.rejects(match, { code: 'PROJECT_MATCH_NOT_FOUND', roots: [f.root.path] });
+  f.relay.projects = [f.codex];
+  for (const id of [duplicate, f.ag.projectId]) f.saveAgProject(id, [f.secondary]);
+  await assert.rejects(match, { code: 'PROJECT_MATCH_NOT_FOUND', roots: [f.root.path] });
+});
+
+test('automatic pair and Codex discovery skip generated Sidecar projects while explicit IDs still resolve', async t => {
+  const f = await fixture(t);
+  const sidecarId = 'project-bridge-collaboration';
+  const sidecar = { sidecarId };
+  const generatedProjectId = randomUUID();
+  f.saveAgProject(f.ag.projectId, [f.primary], { sidecar });
+  f.saveAgProject(generatedProjectId, [f.primary], { name: sidecarId, sidecar,
+    projectResources: { resources: [{ gitFolder: resource(f.primary) }] } });
+
+  assert.deepEqual(await f.desktop.matchPair(f.root, account, { id: f.registered.id }), f.registered);
+  const { link } = await f.desktop.resolveSource('codex', { codex: true }, [], account);
+  assert.equal(link.dynamic, true);
+  assert.equal(link.antigravity.projectId, f.ag.projectId);
+  const { call } = mcpTools('codex', f.open(), f.desktop, { codex: true });
+  assert.deepEqual((await call('list_chats', {})).chats.map(chat => chat.id), [f.ag.chatId]);
+
+  const explicit = { ...f.registered, antigravity: { projectId: generatedProjectId } };
+  const { antigravity } = await f.desktop.validateLink(explicit, account);
+  assert.equal(antigravity.id, generatedProjectId);
+  assert.equal(antigravity.generatedSidecar, true);
+});
+
+test('Codex automatically lists and reads Antigravity, reuses registered links and rejects ambiguous project files', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  const { call } = mcpTools('codex', store, f.desktop, { codex: true });
+  const listed = await call('list_chats', {});
+  assert.deepEqual(listed.chats.map(chat => chat.id), [f.ag.chatId]);
+  assert.equal((await call('read_chat', { chatId: f.ag.chatId })).chat.id, f.ag.chatId);
+  const codexLink = (await f.desktop.resolveSource('codex', { codex: true }, [], account)).link;
+  assert.deepEqual(codexLink, (await f.desktop.resolveSource('antigravity', f.agMeta, [], account)).link);
+  assert.equal((await call('list_chats', { root: f.secondary })).code, 'CHAT_OUT_OF_SCOPE');
+
+  assert.match((await call('submit', task())).message, /node src\/main\.mjs pair <link-id> <shared-folder>.*node src\/install\.mjs <link-id> --apply/);
+  assert.equal((await call('submit', { ...task(), model: defaultCodexModel })).code, 'UNSUPPORTED_OPTION');
+  const duplicate = randomUUID();
+  f.saveAgProject(duplicate, [f.secondary]);
+  f.saveAgProject(f.ag.projectId, [f.outside]);
+  assert.deepEqual((await call('list_chats', {})).roots, [f.root.path]);
+  assert.equal((await call('list_chats', {})).code, 'PROJECT_MATCH_NOT_FOUND');
+  f.saveAgProject(duplicate, [f.primary]);
+  f.saveAgProject(f.ag.projectId, [f.primary]);
+  const ambiguous = await call('list_chats', {});
+  assert.equal(ambiguous.code, 'PROJECT_MATCH_AMBIGUOUS');
+  assert.deepEqual(new Set(ambiguous.candidates.map(candidate => candidate.antigravityProjectId)), new Set([duplicate, f.ag.projectId]));
+
+  store.addLink(f.registered);
+  store.heartbeat(f.registered.id);
+  f.senderTurn.items = [{ type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread', output: {
+    text: `<codex_delegation><source_thread_id>original</source_thread_id><input>${returnMarker(randomUUID())}\nreceipt</input></codex_delegation>`
+  } }];
+  assert.equal((await call('submit', task())).code, 'RESULT_LOOP');
+  f.senderTurn.items = [];
+  const queued = await call('submit', task());
+  assert.equal(queued.state, 'queued');
+  const saved = store.read(queued.jobId);
+  assert.equal(saved.linkId, f.registered.id);
+  assert.equal(Object.hasOwn(saved, 'model'), false);
+  assert.equal(Object.hasOwn(saved, 'effort'), false);
+  store.addLink({ ...f.registered, id: 'duplicate' });
+  assert.equal((await call('list_chats', {})).code, 'PROJECT_MATCH_AMBIGUOUS');
+});
+
+test('dynamic MCP submit, get and wait advance persisted jobs without a Sidecar', async t => {
+  const f = await fixture(t);
+  let store = f.open();
+  let mcp = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  assert.deepEqual(Object.fromEntries([...mcp.tools].map(([name, tool]) => [name, tool.annotations.readOnlyHint])), {
+    bridge_list_chats: true,
+    bridge_read_chat: true,
+    bridge_submit: false,
+    bridge_get_job: true,
+    bridge_wait_job: true
+  });
+  for (const tool of mcp.tools.values()) {
+    assert.equal(tool.inputSchema.linkId.isOptional(), true);
+    assert.equal(tool.inputSchema.root.isOptional(), true);
+    assert.equal(tool.inputSchema.root.safeParse('relative').success, false);
+  }
+  assert.ok(mcp.tools.get('bridge_submit').inputSchema.model.description.includes(defaultCodexModel));
+  assert.ok(mcp.tools.get('bridge_submit').inputSchema.effort.description.includes(defaultCodexEffort));
+  const rejected = await mcp.call('submit', { ...task(), returnMode: 'notify' });
+  assert.equal(rejected.code, 'WORKER_UNAVAILABLE');
+  assert.equal(f.relay.writes.length, 0);
+
+  const input = task();
+  const accepted = await mcp.call('submit', input);
+  assert.equal(accepted.state, 'accepted');
+  const job = store.read(accepted.jobId);
+  assert.equal(store.link(job.linkId), null);
+  assert.equal(store.lastHeartbeat(job.linkId), null);
+  assert.equal(job.model, defaultCodexModel);
+  assert.equal(job.effort, defaultCodexEffort);
+  assert.equal(f.relay.writes[0].model, defaultCodexModel);
+  assert.equal(f.relay.writes[0].thinking, defaultCodexEffort);
+
+  f.close(store);
+  store = f.open();
+  mcp = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  const running = await mcp.call('get_job', { jobId: accepted.jobId });
+  assert.equal(running.state, 'running');
+  const target = f.snapshots.get(running.targetChatId);
+  target.thread.status = { type: 'idle' };
+  target.turns[0].status = 'completed';
+  target.turns[0].items.push({ type: 'agentMessage', phase: 'final_answer', text: 'native result' });
+  const completed = await mcp.call('wait_job', { jobId: running.jobId, afterSeq: running.seq, timeoutMs: 100 });
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.result, 'native result');
+  assert.equal((await mcp.call('submit', { ...input, model: defaultCodexModel, effort: defaultCodexEffort })).jobId, accepted.jobId);
+  assert.equal(f.relay.writes.length, 1);
+});
+
+test('MCP serializes concurrent inline dispatch and recovers an uncertain delivery across restart', async t => {
+  const f = await fixture(t);
+  let store = f.open();
+  let mcp = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const queued = Promise.withResolvers();
+  const secondInput = task();
+  const save = store.submit;
+  t.mock.method(store, 'submit', input => {
+    const job = save(input);
+    if (job.requestId === secondInput.requestId) queued.resolve();
+    return job;
+  });
+  f.relay.create = async () => {
+    entered.resolve();
+    await release.promise;
+    f.relay.create = null;
+    throw error('RELAY_DELIVERY_UNCONFIRMED', 'Native reply lost', 'unknown');
+  };
+  const first = mcp.call('submit', task());
+  await entered.promise;
+  const second = mcp.call('submit', secondInput);
+  await queued.promise;
+  await nextTurn();
+  assert.equal(f.relay.writes.length, 1);
+  release.resolve();
+  const [uncertain, accepted] = await Promise.all([first, second]);
+  assert.equal(uncertain.state, 'delivery_unknown');
+  assert.equal(accepted.state, 'accepted');
+  const saved = store.read(uncertain.jobId);
+  const snapshot = f.snapshots.get(accepted.targetChatId);
+  snapshot.turns.unshift({ id: randomUUID(), status: 'completed', items: [
+    { type: 'userMessage', content: [{ type: 'text', text: f.relay.writes[0].prompt }] },
+    { type: 'agentMessage', phase: 'final_answer', text: 'recovered marker' }
+  ] });
+  f.desktop.creationReceipt = async () => null;
+  f.close(store);
+  store = f.open();
+  mcp = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  t.mock.method(Date, 'now', () => saved.retryAt + 1);
+  const observations = await Promise.all([
+    mcp.call('get_job', { jobId: uncertain.jobId }),
+    mcp.call('wait_job', { jobId: uncertain.jobId, afterSeq: uncertain.seq, timeoutMs: 50 })
+  ]);
+  for (const job of observations) {
+    assert.equal(job.state, 'completed');
+    assert.equal(job.recovered, true);
+    assert.equal(job.result, 'recovered marker');
+  }
+  assert.equal(f.relay.writes.length, 2);
+});
+
+test('dynamic WSL jobs retain the same native target claim as registered jobs on that host', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  const hostId = 'remote-wsl:Ubuntu';
+  const paired = { ...f.registered, codex: { ...f.registered.codex, hostId } };
+  const dynamic = { ...paired, id: 'auto-remote', dynamic: true };
+  const windows = { ...f.registered, id: 'windows' };
+  for (const link of [paired, windows]) {
+    store.addLink(link);
+    store.heartbeat(link.id);
+  }
+  const origin = { provider: 'antigravity', id: randomUUID() };
+  const target = { chatId: randomUUID() };
+  const sent = [];
+  const desktop = { read: async () => {}, validateLink: async () => {}, async send(link) {
+    sent.push(link.id);
+    if (link.dynamic) throw error('RELAY_DELIVERY_UNCONFIRMED', 'Native reply lost', 'unknown');
+    return { chatId: target.chatId };
+  } };
+  const enqueue = link => submitJob(store, desktop, link, origin, account, { ...task(), target });
+  const uncertain = await enqueue(dynamic);
+  const blocked = await enqueue(paired);
+  const independent = await enqueue(windows);
+  for (const link of [dynamic, paired, windows]) await workOnce(store, desktop, link);
+  assert.deepEqual(sent, [dynamic.id, windows.id]);
+  assert.equal(store.read(uncertain.jobId).hostId, hostId);
+  assert.equal(store.read(uncertain.jobId).state, 'delivery_unknown');
+  assert.equal(store.read(blocked.jobId).state, 'queued');
+  assert.equal(store.read(independent.jobId).state, 'accepted');
+});
+
+test('environment overrides apply independently and only to omitted Codex options', () => {
+  const config = new URL('../src/config.mjs', import.meta.url).href;
+  const store = new URL('../src/store.mjs', import.meta.url).href;
+  const worker = new URL('../src/worker.mjs', import.meta.url).href;
+  const evaluated = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { randomUUID } from 'node:crypto';
+    import { defaultCodexModel, defaultCodexEffort } from ${JSON.stringify(config)};
+    import { openStore } from ${JSON.stringify(store)};
+    import { submitJob } from ${JSON.stringify(worker)};
+    assert.equal(defaultCodexModel, 'relay-selected-model');
+    assert.equal(defaultCodexEffort, 'high');
+    const store = openStore(':memory:');
+    const link = { id: 'paired' };
+    const origin = { provider: 'antigravity', id: randomUUID() };
+    const enqueue = async (settings, provider = origin.provider) => {
+      const result = await submitJob(store, {}, link, { ...origin, provider }, 'account', {
+        requestId: randomUUID(), prompt: 'A task', target: { title: 'Test' }, ...settings
+      });
+      const { model, effort } = store.read(result.jobId);
+      return [model, effort];
+    };
+    store.heartbeat(link.id);
+    assert.deepEqual(await enqueue({ effort: 'ultra' }), ['relay-selected-model', 'ultra']);
+    assert.deepEqual(await enqueue({ model: 'custom-model' }), ['custom-model', 'high']);
+    assert.deepEqual(await enqueue({}, 'codex'), [undefined, undefined]);
+    store.close();
+  `], { encoding: 'utf8', windowsHide: true, env: { ...process.env,
+    PROJECT_BRIDGE_DEFAULT_CODEX_MODEL: ' relay-selected-model ', PROJECT_BRIDGE_DEFAULT_CODEX_EFFORT: ' high ' } });
+  assert.equal(evaluated.status, 0, evaluated.stderr);
+});

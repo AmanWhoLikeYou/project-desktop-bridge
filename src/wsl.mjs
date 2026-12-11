@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { error, must, wslHost } from './config.mjs';
+import { directory, error, must, wslHost } from './config.mjs';
 
 const exec = promisify(execFile);
 const windowsNode = process.env.PROJECT_BRIDGE_WINDOWS_NODE ?? '/mnt/c/Program Files/nodejs/node.exe';
@@ -35,8 +35,16 @@ const resolveGatewayPath = createWslPathResolver();
 
 export function inferWslTransport(run = runGateway) {
   return wslHost ? async (operation, args, account, { link, receiptId } = {}) => {
-    must(link?.codex.hostId === wslHost, 'WSL_HOST_MISMATCH', 'Select a project saved on this Ubuntu host');
-    return run(operation, { args, account, receiptId, projectId: link.codex.projectId, hostId: wslHost, root: link.root.path });
+    const discovery = !link && ['list_projects', 'read_thread'].includes(operation);
+    must(discovery || link?.codex.hostId === wslHost, 'WSL_HOST_MISMATCH', 'Select a project saved on this Ubuntu host');
+    const projectPath = link?.codex.savedPath;
+    if (projectPath !== undefined) {
+      // The gateway checks the saved path, while Linux can verify its physical directory.
+      const physical = directory(projectPath);
+      must(physical.path === link.root.path && physical.identity === link.root.identity,
+        'PROJECT_SCOPE_CHANGED', 'The saved Codex path no longer points to the shared directory');
+    }
+    return run(operation, { args, account, receiptId, projectId: link?.codex.projectId, hostId: wslHost, root: link?.root.path, projectPath });
   } : null;
 }
 

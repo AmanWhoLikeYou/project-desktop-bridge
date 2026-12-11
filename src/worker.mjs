@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { other } from './config.mjs';
+import { codexEfforts, defaultCodexEffort, defaultCodexModel, must, other } from './config.mjs';
 import { finalStates } from './store.mjs';
 import { returnMarker, taskMarker } from './transcript.mjs';
 
@@ -8,12 +8,49 @@ const idleGrace = 15000;
 const reconciliationLimit = 120000;
 const returnGrace = 10000;
 const stopHintLifetime = 30000;
+const observationWriteInterval = 30000;
+const observationBackoff = [4000, 8000, 15000, 30000];
 const afterRetry = () => Date.now() + retryDelay;
 const preDispatch = exception => exception.deliveryState === 'not_sent' || (exception.deliveryState !== 'unknown' &&
   (exception.reachedCompanion === false || (exception.sent === false && exception.reachedCompanion !== true)));
 const retryable = new Set(['TARGET_BUSY', 'RELAY_TIMEOUT', 'RELAY_UNREACHABLE', 'ANTIGRAVITY_SIDECAR_REQUIRED']);
 const waiting = new Set(['waitingOnApproval', 'waitingOnUserInput']);
+const acceptedStates = new Set(['accepted', 'running', 'needs_input']);
 const diagnosis = exception => ({ code: exception.code ?? 'DESKTOP_ERROR', reason: exception.message.slice(0, 600) });
+const sameDiagnostic = (left, right) => left?.code === right.code && left?.reason === right.reason;
+const boundTurn = (job, chatId = job.targetChatId ?? job.target.chatId, turnId = job.nativeTurnId) =>
+  Boolean(turnId || (chatId && acceptedStates.has(job.state)));
+
+export function drivesInline(link, origin, returnMode) {
+  return link.dynamic === true && origin.provider === 'antigravity' && returnMode === 'inline';
+}
+
+export async function submitJob(store, desktop, link, origin, account, input) {
+  must(!origin.resultTurn, 'RESULT_LOOP', 'A completion notification cannot dispatch another request');
+  must(!input.prompt.includes('\0'), 'INVALID_PROMPT', 'A prompt cannot contain NUL');
+  const provider = other(origin.provider);
+  must(provider === 'codex' || (input.model === undefined && input.effort === undefined),
+    'UNSUPPORTED_OPTION', 'Model and effort settings are available only for Codex targets');
+  const returnMode = input.returnMode ?? 'inline';
+  const model = provider === 'codex' ? (input.model ?? defaultCodexModel).trim() : undefined;
+  const effort = provider === 'codex' ? input.effort ?? defaultCodexEffort : undefined;
+  must(model === undefined || model.length > 0, 'INVALID_MODEL', 'A model name cannot be empty');
+  must(effort === undefined || codexEfforts.includes(effort), 'INVALID_EFFORT', 'Choose a supported Codex reasoning effort');
+  const job = { target: input.target, prompt: input.prompt, requestId: input.requestId, linkId: link.id, returnMode, model, effort,
+    origin: { provider: origin.provider, id: origin.id }, account, ...(link.dynamic ? { hostId: link.codex.hostId } : {}) };
+  // Receipts created before the MCP supplied defaults still accept the original request.
+  const saved = store.existingRequest(job, provider === 'codex' ? { model: input.model, effort: input.effort } : undefined);
+  if (saved) return publicJob(saved);
+  if (!drivesInline(link, origin, returnMode)) {
+    must(Date.now() - (store.lastHeartbeat(link.id) ?? 0) < 120000, 'WORKER_UNAVAILABLE', link.dynamic
+      ? 'This operation requires a project Sidecar. Run node src/main.mjs pair <link-id> <shared-folder>, then node src/install.mjs <link-id> --apply.'
+      : 'The paired Antigravity Sidecar has not started');
+  }
+  if (input.target.chatId) await desktop.read(link, provider, input.target.chatId, account, { limit: 1 }).catch(exception => {
+    if (exception.code !== 'HISTORY_UNAVAILABLE') throw exception;
+  });
+  return publicJob(store.submit(job));
+}
 
 function originalPrompt(job, link) {
   const from = job.origin.provider === 'codex' ? 'Codex' : 'Antigravity';
@@ -45,8 +82,7 @@ async function findDispatch(desktop, link, provider, job, marker, target) {
 }
 
 function retryChanges(job, details) {
-  const previous = job.workerDiagnostic;
-  return { retryAt: afterRetry(), ...(previous?.code === details.code && previous.reason === details.reason ? {} : { workerDiagnostic: details }) };
+  return { retryAt: afterRetry(), ...(sameDiagnostic(job.workerDiagnostic, details) ? {} : { workerDiagnostic: details }) };
 }
 
 function recordObservation(store, job, { chatId, outcome, active, idle, transcript } = {}, failure) {
@@ -54,22 +90,32 @@ function recordObservation(store, job, { chatId, outcome, active, idle, transcri
   const targetChatId = chatId ?? job.targetChatId ?? job.target.chatId;
   const nativeTurnId = outcome?.nativeTurnId ?? job.nativeTurnId;
   const terminal = finalStates.has(outcome?.state);
+  const bound = boundTurn(job, targetChatId, nativeTurnId);
   const binding = { targetChatId, nativeTurnId, transcript: terminal ? null : transcript ?? job.transcript };
+  const observationState = failure ? 'unavailable' : 'ok';
+  const refreshObservedAt = !failure && (job.observationState !== 'ok' || terminal ||
+    (active && outcome.state !== job.state) || now - job.lastObservedAt >= observationWriteInterval);
+  const observation = { observationState, ...(refreshObservedAt ? { lastObservedAt: now } : {}),
+    ...(!failure ? { workerDiagnostic: null, observationBackoffStep: null } : {}) };
   let state = job.state;
   let changes;
   if (terminal || active) {
     state = outcome.state;
-    changes = { ...binding, retryAt: null, idleDeadline: null, reconcileDeadline: null, workerDiagnostic: null,
+    changes = { ...binding, ...observation, retryAt: null, idleDeadline: null, reconcileDeadline: null,
       ...(terminal ? { result: outcome.result, returnState: job.returnMode === 'notify' ? 'pending' : job.returnState } : {}),
       ...(job.state === 'delivery_unknown' ? { recovered: true, diagnostic: null } : {}) };
   } else {
-    const idleDeadline = job.idleDeadline ?? (idle ? now + idleGrace : null);
-    const reconcileDeadline = job.reconcileDeadline ?? now + reconciliationLimit;
-    const deadline = Math.min(idleDeadline ?? Infinity, reconcileDeadline);
-    changes = { ...binding, idleDeadline, reconcileDeadline, retryAt: null };
+    const idleDeadline = idle ? job.idleDeadline ?? now + idleGrace : null;
+    const reconcileDeadline = bound ? null : job.reconcileDeadline ?? now + reconciliationLimit;
+    const deadline = Math.min(idleDeadline ?? Infinity, reconcileDeadline ?? Infinity);
+    changes = { ...binding, ...observation, idleDeadline, reconcileDeadline, retryAt: null };
     if (failure) {
       Object.assign(changes, retryChanges(job, failure));
-      changes.retryAt = Math.min(changes.retryAt, deadline);
+      if (bound) {
+        const step = Math.min((job.observationBackoffStep ?? -1) + 1, observationBackoff.length - 1);
+        changes.observationBackoffStep = step;
+        changes.retryAt = now + observationBackoff[step];
+      } else changes.retryAt = Math.min(changes.retryAt, deadline);
     }
     if (now >= deadline) {
       const evidence = failure ?? (outcome?.reason ? { code: 'AMBIGUOUS_NATIVE_INPUT', reason: outcome.reason } : null) ??
@@ -84,7 +130,7 @@ function recordObservation(store, job, { chatId, outcome, active, idle, transcri
         diagnostic: { code: 'RESULT_UNVERIFIED', reason: evidence ? `${reason}: ${evidence.code}: ${evidence.reason}` : reason },
         returnState: job.returnMode === 'notify' ? 'pending' : job.returnState
       });
-    } else if (outcome?.state === 'delivery_unknown') {
+    } else if (!bound && outcome?.state === 'delivery_unknown') {
       state = 'delivery_unknown';
       if (job.diagnostic?.reason !== outcome.reason) changes.diagnostic = { code: 'AMBIGUOUS_NATIVE_INPUT', reason: outcome.reason };
     } else if (job.state === 'delivery_unknown' && outcome?.nativeTurnId) {
@@ -97,15 +143,37 @@ function recordObservation(store, job, { chatId, outcome, active, idle, transcri
   }
 }
 
+async function recoverCreation(store, desktop, link, job) {
+  let details;
+  try {
+    const receipt = await desktop.creationReceipt(link, job.id, job.creationRequestHash, job.account);
+    if (receipt?.status === 'completed') {
+      return store.update(job, 'accepted', { targetChatId: receipt.chatId, nativeTurnId: receipt.nativeTurnId,
+        reconcileDeadline: null, recovered: true, diagnostic: null });
+    }
+    if (receipt?.status === 'failed') {
+      details = { code: 'CREATION_RECEIPT_FAILED', reason: String(receipt.error?.message ?? 'Native creation failed to confirm delivery').slice(0, 600) };
+    }
+  } catch (exception) { details = diagnosis(exception); }
+  return details && !sameDiagnostic(job.diagnostic, details) ? store.update(job, job.state, { diagnostic: details }) : job;
+}
+
 async function dispatchJob(store, desktop, link, job, provider) {
   const transcript = provider === 'antigravity'
     ? job.target.chatId ? await desktop.transcriptBaseline(link, job.target.chatId) : { offset: 0, identity: null }
     : undefined;
+  const prompt = originalPrompt(job, link);
+  const options = { model: job.model, effort: job.effort };
+  const creationRequestHash = provider === 'codex' && !job.target.chatId
+    ? desktop.creationRequestHash(link, job.target, prompt, options) : undefined;
   const now = Date.now();
-  const claimed = store.update(job, 'dispatching', { dispatchStartedAt: now, leaseUntil: now + 75000, transcript });
-  if (!claimed) return;
+  const claimed = store.update(job, 'dispatching', { dispatchStartedAt: now, leaseUntil: now + 75000, transcript, creationRequestHash });
+  if (!claimed) {
+    store.update(job, job.state, { retryAt: afterRetry() });
+    return;
+  }
   try {
-    const reply = await desktop.send(link, provider, job.target, originalPrompt(job, link), job.account, job.id);
+    const reply = await desktop.send(link, provider, job.target, prompt, job.account, job.id, options);
     store.update(claimed, waiting.has(reply.status) ? 'needs_input' : 'accepted',
       { targetChatId: reply.chatId, nativeTurnId: reply.nativeTurnId, retryAt: null });
   } catch (exception) {
@@ -153,7 +221,10 @@ async function deliverResult(store, desktop, link, job) {
   const now = Date.now();
   const claimed = store.update(job, job.state, { returnState: 'sending', returnStartedAt: now,
     returnLeaseUntil: now + 75000, returnTranscript });
-  if (!claimed) return;
+  if (!claimed) {
+    store.update(job, job.state, { retryAt: afterRetry() });
+    return;
+  }
   try {
     const reply = await desktop.send(link, job.origin.provider, { chatId: job.origin.id }, returnPrompt(job), job.account);
     store.update(claimed, job.state, { returnNativeTurnId: reply.nativeTurnId, returnConfirmDeadline: Date.now() + returnGrace, retryAt: null });
@@ -169,17 +240,15 @@ async function deliverResult(store, desktop, link, job) {
 }
 
 export async function workOnce(store, desktop, link) {
-  const jobs = store.pending(link.id);
+  const jobs = store.pending(link.id).filter(job => !link.dynamic || drivesInline(link, job.origin, job.returnMode));
   const stopHints = new Map(store.takeHookEvents(link.id)
     .filter(event => event.fully_idle && Date.now() - event.observed < stopHintLifetime)
     .map(event => [event.conversation, event.observed]));
-  const occupied = new Set(jobs.filter(job => !finalStates.has(job.state) && job.state !== 'queued')
-    .map(job => job.targetChatId ?? job.target.chatId).filter(Boolean));
   for (const job of jobs) {
     const now = Date.now();
     const provider = other(job.origin.provider);
     const terminal = finalStates.has(job.state);
-    const deadline = terminal ? Infinity : Math.min(job.idleDeadline ?? Infinity, job.reconcileDeadline ?? Infinity);
+    const deadline = terminal ? Infinity : Math.min(job.idleDeadline ?? Infinity, boundTurn(job) ? Infinity : job.reconcileDeadline ?? Infinity);
     let watchChat;
     if (!terminal && provider === 'antigravity' && job.state !== 'queued') watchChat = job.targetChatId ?? job.target.chatId;
     if (terminal && job.origin.provider === 'antigravity' && ['sending', 'unknown'].includes(job.returnState)) watchChat = job.origin.id;
@@ -198,13 +267,16 @@ export async function workOnce(store, desktop, link) {
         if (!checking) continue;
       }
       if (job.state === 'queued') {
-        if (job.target.chatId && occupied.has(job.target.chatId)) continue;
         await desktop.validateLink(link, job.account);
         await dispatchJob(store, desktop, link, job, provider);
-        if (job.target.chatId) occupied.add(job.target.chatId);
         continue;
       }
       await desktop.validateLink(link, checking.account);
+      if (provider === 'codex' && checking.state === 'delivery_unknown' && checking.creationRequestHash &&
+          !checking.targetChatId && !checking.target.chatId) {
+        checking = await recoverCreation(store, desktop, link, checking);
+        if (!checking) continue;
+      }
       const match = await findDispatch(desktop, link, provider, checking, taskMarker(checking.id), checking.targetChatId ?? checking.target.chatId);
       recordObservation(store, checking, match);
     } catch (exception) {
@@ -228,6 +300,8 @@ export async function waitForStopHook(store, linkId, interval = 1500) {
 }
 
 export function publicJob(job) {
-  const { id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic } = job;
-  return { jobId: id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic };
+  const { id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic,
+    observationState, lastObservedAt } = job;
+  return { jobId: id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic,
+    ...(observationState === undefined ? {} : { observationState }), ...(lastObservedAt === undefined ? {} : { lastObservedAt }) };
 }
