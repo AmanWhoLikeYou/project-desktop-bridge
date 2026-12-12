@@ -1,13 +1,22 @@
 import { execFile, spawn } from 'node:child_process';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { directory, error, must, wslHost } from './config.mjs';
+import { runtimeHome } from './upstream.mjs';
 
 const exec = promisify(execFile);
-const windowsNode = process.env.PROJECT_BRIDGE_WINDOWS_NODE ?? '/mnt/c/Program Files/nodejs/node.exe';
+const gatewayConfig = path.join(runtimeHome, 'windows-node.json');
+function windowsNode() {
+  if (process.env.PROJECT_BRIDGE_WINDOWS_NODE) return process.env.PROJECT_BRIDGE_WINDOWS_NODE;
+  if (!existsSync(gatewayConfig)) return '/mnt/c/Program Files/nodejs/node.exe';
+  const node = JSON.parse(readFileSync(gatewayConfig, 'utf8'));
+  must(typeof node === 'string' && path.isAbsolute(node) && path.basename(node).toLowerCase() === 'node.exe',
+    'WSL_GATEWAY_PATH', 'Reinstall the Windows gateway with install.cmd --wsl Ubuntu');
+  return node;
+}
 const gatewaySource = fileURLToPath(new URL('./wsl-native.mjs', import.meta.url));
 
 export function createWslPathResolver(run = exec) {
@@ -52,7 +61,7 @@ async function runGateway(operation, payload) {
   const windowsPath = await resolveGatewayPath(payload.hostId, gatewaySource);
   const mutations = new Set(['create_thread', 'send_message_to_thread']);
   return new Promise((resolve, reject) => {
-    const child = spawn(windowsNode, [windowsPath, operation], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(windowsNode(), [windowsPath, operation], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const output = [], detail = [];
     let bytes = 0;
     let stopped = false;

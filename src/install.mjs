@@ -86,12 +86,13 @@ function planSkill(saved, expected, label, update) {
   return ['content'];
 }
 
-export function planInstall(link, { home = homedir(), runtime = process.execPath, host = wslHost, update = false, repairAssignment = false } = {}) {
+export function planInstall(link, { home = homedir(), codexHome = path.join(home, '.codex'), runtime = process.execPath,
+  host = wslHost, update = false, repairAssignment = false, relayRoot } = {}) {
   const global = link === null;
   const id = global ? desktopWorker : link.id;
   must(global || /^[a-z][a-z0-9-]{0,39}$/.test(id ?? ''), 'INVALID_LINK', 'Choose a registered project link');
   const agConfig = path.join(home, '.gemini', 'config');
-  const codexFile = path.join(home, '.codex', 'config.toml');
+  const codexFile = path.join(codexHome, 'config.toml');
   const settings = path.join(agConfig, 'config.json');
   const mcp = path.join(agConfig, 'mcp_config.json');
   const hooksFile = path.join(agConfig, 'hooks.json');
@@ -101,7 +102,8 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   // The desktop hosts cache MCP processes. A code change must invalidate their
   // launch configuration as well as the Sidecar's display revision.
   const revision = digest(['config', 'desktop', 'main', 'options', 'store', 'transcript', 'upstream', 'worker', 'wsl', 'wsl-native']
-    .map(file => readNormalized(new URL('./' + file + '.mjs', import.meta.url)))).slice(0, 10);
+    .map(file => readNormalized(new URL('./' + file + '.mjs', import.meta.url)))
+    .concat(readNormalized(new URL('../package-lock.json', import.meta.url)))).slice(0, 10);
   const mcpEnv = global ? { ...linuxEnv, PROJECT_BRIDGE_REVISION: revision } : linuxEnv;
   const updates = [];
   const add = (file, before, after, fields) => {
@@ -113,6 +115,13 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
 
   const savedCodex = read(codexFile);
   const codex = planCodexToml(savedCodex, runtime, [entrypoint, 'mcp', 'codex'], mcpEnv, update);
+  if (relayRoot) {
+    must(global && !host, 'INSTALL_ARGUMENT', 'The native relay belongs to Windows Codex Desktop');
+    const launcher = fileURLToPath(new URL('../scripts/native-relay.mjs', import.meta.url));
+    const relay = planCodexToml(codex.text, runtime, [launcher, relayRoot], {}, update, { relay: true });
+    codex.text = relay.text;
+    codex.fields.push(...relay.fields.map(key => 'codex-native-relay.' + key));
+  }
   add(codexFile, savedCodex, codex.text, codex.fields);
 
   const savedMcp = read(mcp);
@@ -166,7 +175,7 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   const agSkillFields = planSkill(savedAgSkill, expectedAgSkill, 'Antigravity', update);
   add(agSkill, savedAgSkill, expectedAgSkill, agSkillFields);
 
-  const codexSkill = path.join(home, '.codex', 'skills', name, 'SKILL.md');
+  const codexSkill = path.join(codexHome, 'skills', name, 'SKILL.md');
   const savedCodexSkill = read(codexSkill);
   const expectedCodexSkill = readNormalized(codexSkillSource);
   const codexSkillFields = planSkill(savedCodexSkill, expectedCodexSkill, 'Codex', update);

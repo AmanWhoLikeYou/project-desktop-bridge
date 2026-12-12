@@ -1,9 +1,17 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { error, must, wslHost } from './config.mjs';
+import { digest, error, must, wslHost } from './config.mjs';
+
+export const upstreamName = '@minhspark/codex-mcp-bridge';
+export const runtimeHome = path.join(homedir(), '.local', 'share', 'project-desktop-bridge');
+export function runtimeDirectory() {
+  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'));
+  return path.join(runtimeHome, process.platform + '-' + process.arch + '-' + digest(lock).slice(0, 16));
+}
+export const packageRoot = directory => path.join(directory, 'node_modules', upstreamName);
 
 const contracts = {
   native: ['native-relay', ['NativeDesktopRelay', 'NativeDesktopRelay.prototype.requestDesktop', 'desktopTaskSocketPath', 'accountRelaySocketPath']],
@@ -15,10 +23,15 @@ const contracts = {
   sidecar: ['antigravity-sidecar', ['createAntigravityParentGuard']]
 };
 
-function defaultRoot() {
+export function defaultRoot() {
+  if (process.env.PROJECT_BRIDGE_UPSTREAM) return process.env.PROJECT_BRIDGE_UPSTREAM;
+  const managed = packageRoot(runtimeDirectory());
+  if (existsSync(path.join(managed, 'package.json'))) return managed;
+  const local = path.join(import.meta.dirname, '..', 'node_modules', upstreamName);
+  if (existsSync(path.join(local, 'package.json'))) return local;
   const modules = wslHost ? path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules')
     : path.join(process.env.APPDATA || homedir(), 'npm', 'node_modules');
-  return process.env.PROJECT_BRIDGE_UPSTREAM || path.join(modules, '@minhspark', 'codex-mcp-bridge');
+  return path.join(modules, upstreamName);
 }
 
 function compatibleVersion(version) {
@@ -55,6 +68,7 @@ export function upstream(root = defaultRoot()) {
   }
   must(compatibleVersion(version), 'UPSTREAM_VERSION', versionMessage);
   const fallback = createRequire(manifest);
+  const isolated = root.startsWith(runtimeHome + path.sep);
   const modules = new Map();
   async function checkedImport(label, resolve, required) {
     let module;
@@ -76,7 +90,8 @@ export function upstream(root = defaultRoot()) {
   async function select(keys) {
     return Object.fromEntries(await Promise.all(keys.map(async key => [key, await load(key)])));
   }
-  const dependency = (specifier, required) => checkedImport(specifier, () => dependencyUrl(specifier, fallback), required);
+  const dependency = (specifier, required) => checkedImport(specifier, () =>
+    isolated ? pathToFileURL(fallback.resolve(specifier)).href : dependencyUrl(specifier, fallback), required);
   return {
     relay: () => select(['native', 'accounts']),
     desktop: () => select(['native', 'creationReceipts', 'accounts', 'codexSender', 'agConfig', 'processEvidence']),

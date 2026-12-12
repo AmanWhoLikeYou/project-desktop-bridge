@@ -41,6 +41,16 @@ Google [Sidecars 文档](https://antigravity.google/docs/sidecars/) 说明了后
 
 ## 验收记录
 
+### 上游 2.7.11 兼容性
+
+一键安装将桥与 Windows 原生中继固定到同一份 `@minhspark/codex-mcp-bridge@2.7.11`。更换中继路径后，已启动的客户端可能仍持有旧进程。完全退出并重新打开两个客户端，再用 Codex 的 `native_relay_status` 检查 `companion` 的实际版本。
+
+- [上游 2.7.11](https://github.com/buidangminh23/codex-mcp-bridge/releases/tag/v2.7.11) 在已连接的通道失去响应时，可以为 `list_projects` 和 `read_thread` 换连接重试一次。Windows 桥为这两类读取预留 32 秒，覆盖中继的 30 秒请求时限。WSL 网关已有 45 秒。新建和续派的超时及投递规则保持不变。
+- Windows 和 Ubuntu WSL 均验证了 2.7.11 模块加载、两端 MCP 工具定义与 2.7.8 一致、只读项目查询。Windows 另验证了当前目录的实时匹配。自动化测试在 Windows 通过 77 项，在 WSL 通过 75 项并跳过 2 项 Windows 专用测试。
+- [断连回归测试](test/relay-recovery.test.mjs) 用真实上游客户端连接隔离的模拟桌面，验证两类读取能恢复、原连接上已发送的请求能正常结束、回执不明的发送不会重放。本轮只读联调时，已启动的桌面中继仍为 2.7.8。以下真实派工记录来自升级前的验收。
+
+### 升级前的双向桌面验收
+
 2026-12-12，Windows 原生桌面。发起验收的原 Codex 聊天仍持有旧版 MCP，所以它只负责委托反重力。以下正式验收任务由已重载的反重力 MCP 和新建的 Codex 桌面聊天发起。检查 SQLite 作业记录确认两端使用相同的 `auto-` 路由，未通过显式配对完成验收。
 
 | 场景 | 观测 |

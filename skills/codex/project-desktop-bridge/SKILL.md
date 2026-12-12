@@ -27,7 +27,7 @@ description: >-
 ### 2. 发起派工（`bridge_submit`）
 - **生成全新 UUID** 作为 `requestId`；每个独立任务都必须使用新的 `requestId`。
 - 用户指定反重力模型时传 `model`。可选原生 ID 或 `flash_lite`、`flash`、`pro`。只有 `gemini-4-hydrogen` 和 `gemini-4-neon` 支持将 `effort`（low、medium、high、xhigh）映射到原生模型变体。未指定就省略，不能擅自降档。原生服务可能回退，查看回执的 `requestedModel` 和 `observedModel`，后者缺失时不可推断实际模型。
-- `WORKER_UNAVAILABLE` 时运行 `node src/main.mjs status` 查看全局心跳，确认同一环境的 Antigravity 已打开并启用 project-desktop-bridge。首次安装使用 `node src/install.mjs --global --apply`。
+- `WORKER_UNAVAILABLE` 时确认同一环境的 Antigravity 已打开并启用 project-desktop-bridge。首次安装或更新，在 Windows 的桥仓库中运行 `.\install.cmd`，需要同时配置 Ubuntu 时用 `.\install.cmd --wsl Ubuntu`，按实际发行版替换名称。安装后重启两个客户端。
 - **默认使用 `returnMode: "inline"`**：不要主动推荐或默认开启 `notify`。
   - 原因：`notify` 回执送达当前聊天后，该回执回合会被标记为 `resultTurn`，受 `RESULT_LOOP` 限制**禁止再次调用 `bridge_submit`**，会阻断你在同一个任务里继续发起下一轮来回协作。
   - 仅在用户明确要求“一次性后台回传、结束后无需继续自动跟进”时，才设置 `returnMode: "notify"`。

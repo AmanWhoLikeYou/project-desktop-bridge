@@ -19,6 +19,9 @@ const idleStatus = 'CASCADE_RUN_STATUS_IDLE';
 const projectIdPattern = UUID;
 const antigravityChatLimit = 100;
 const codexObservationPages = 5;
+// In 2.7.11 the relay can reconnect after the first third of its 30s
+// deadline. A 10s caller timeout would discard the recovered read.
+const relayReadTimeoutMs = 32000;
 const processEvidenceTtl = 45000;
 const validPid = pid => Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff;
 const validStart = time => typeof time === 'string' && /^[1-9]\d{0,18}$/.test(time);
@@ -179,8 +182,10 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       await options.check?.();
       return verifyReply(await remoteDispatch(operation, args, fingerprint, options));
     }
+    const recoverableRead = operation === 'list_projects' || operation === 'read_thread';
     const response = await relay.requestDesktop(operation, args, {
-      timeoutMs: options.timeoutMs ?? 10000, accountContext: identity, creationReceiptId: options.receiptId,
+      timeoutMs: options.timeoutMs ?? (recoverableRead ? relayReadTimeoutMs : 10000),
+      accountContext: identity, creationReceiptId: options.receiptId,
       beforeSend: async () => { recheck(); await options.check?.(); recheck(); }
     });
     return verifyReply(response.result);

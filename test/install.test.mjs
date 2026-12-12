@@ -6,6 +6,79 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { applyInstall, planInstall } from '../src/install.mjs';
 import { planCodexToml } from '../src/install-toml.mjs';
+import { planRelay } from '../scripts/relay.mjs';
+
+test('Windows setup merges both MCP servers and updates a custom Codex home exactly once', t => {
+  const home = temp(t);
+  const codexHome = path.join(home, 'custom Codex');
+  const options = { home, codexHome, host: null, update: true, relayRoot: path.join(home, '上游 目录') };
+  mkdirSync(codexHome);
+  const file = path.join(codexHome, 'config.toml');
+  const previous = [
+    '[mcp_servers.other]', 'command = "keep"',
+    '[mcp_servers."codex-native-relay"]', 'command = "old"', 'args = ["old.mjs"]',
+    'env_vars = ["EXISTING"] # preserve', 'startup_timeout_sec = 90',
+    '[mcp_servers.codex-native-relay.env]', 'CUSTOM = "keep"', ''
+  ].join('\r\n');
+  writeFileSync(file, previous);
+  const { updates } = planInstall(null, options);
+  assert.equal(updates.filter(update => update.file === file).length, 1);
+  const backup = applyInstall(updates, path.join(home, 'backup'));
+  const merged = read(file);
+  assert.equal(read(path.join(backup, '0-config.toml')), previous);
+  assert.match(merged, /env_vars = \["EXISTING", "CODEX_APP_TOOLS_PIPE_PATH"\] # preserve/);
+  assert.match(merged, /startup_timeout_sec = 90/);
+  assert.match(merged, /CUSTOM = "keep"/);
+  assert.match(merged, /command = "keep"/);
+  assert.match(merged, /native-relay\.mjs/);
+  assert.ok(merged.includes(quote(options.relayRoot)));
+  assert.match(merged, /\[mcp_servers\.project-desktop-bridge\]/);
+  assert.equal(read(path.join(codexHome, 'skills', mcpName, 'SKILL.md')), readNormalized(codexSkillSource));
+  assert.deepEqual(planInstall(null, options).updates, []);
+});
+
+test('a fresh Windows relay inherits only the pipe variable name and stays off WSL', t => {
+  const home = temp(t);
+  const options = { home, host: null, relayRoot: path.join(home, 'upstream') };
+  const text = planInstall(null, options).updates[0].after;
+  assert.match(text, /\[mcp_servers.codex-native-relay\]/);
+  assert.match(text, /env_vars = \["CODEX_APP_TOOLS_PIPE_PATH"\]/);
+  assert.doesNotMatch(text, /CODEX_APP_TOOLS_PIPE_PATH\s*=/);
+  const host = 'remote-wsl:Ubuntu';
+  assert.throws(() => planInstall(null, { ...options, host }), { code: 'INSTALL_ARGUMENT' });
+  assert.doesNotMatch(planInstall(null, { home, host }).updates[0].after, /native-relay/);
+});
+
+test('relay bootstrap is staged, and a valid existing executor is reused', async t => {
+  const home = temp(t);
+  const file = path.join(home, 'native-relay.json');
+  const id = '01234567-89ab-cdef-0123-456789abcdef';
+  const original = '{"custom":42,"desktopTasks":false}';
+  writeFileSync(file, original);
+  await assert.rejects(planRelay(file, async () => { throw new Error('unavailable'); }), /unavailable/);
+  assert.equal(read(file), original);
+  const changes = await planRelay(file, async () => id);
+  assert.equal(read(file), original);
+  applyInstall(changes, path.join(home, 'backup'));
+  assert.equal(json(file).relayThreadId, id);
+  assert.equal(json(file).desktopTasks, true);
+  assert.equal(json(file).custom, 42);
+  assert.deepEqual(await planRelay(file, assert.fail), []);
+  writeJson(file, { relayThreadId: id });
+  assert.deepEqual((await planRelay(file, assert.fail))[0].fields, ['desktopTasks']);
+  writeJson(file, { relayThreadId: 'invalid' });
+  await assert.rejects(planRelay(file, assert.fail), { code: 'RELAY_CONFIG' });
+});
+
+test('relay registration preserves inline tables and rejects incompatible server settings', () => {
+  const plan = source => planCodexToml(source, 'node', ['entry'], {}, true, { relay: true });
+  const source = 'mcp_servers = { codex-native-relay = { command = "old", env_vars = ["CUSTOM",] } }';
+  const updated = plan(source).text;
+  assert.match(updated, /"CUSTOM", "CODEX_APP_TOOLS_PIPE_PATH"/);
+  assert.equal(plan(updated).text, updated);
+  assert.throws(() => plan('[mcp_servers.codex-native-relay]\nenv_vars = "bad"'), { code: 'MCP_CONFIG_FORMAT' });
+  assert.throws(() => plan('[mcp_servers.codex-native-relay]\nurl = "http://localhost"'), { code: 'MCP_CONFIG_CONFLICT' });
+});
 
 const link = { id: 'collaboration', antigravity: { projectId: 'project-id' } };
 const entry = fileURLToPath(new URL('../src/main.mjs', import.meta.url));
@@ -204,7 +277,7 @@ test('install syncs dedicated Antigravity and Codex skills and guards customized
   assert.match(agBody, /必须调用 `ask_question` 并等待/);
   assert.match(agBody, /PROJECT_MATCH_NOT_FOUND.*重试.*禁止.*`worker-relay`/);
   assert.match(agBody, /gpt-6\.3-astra/);
-  assert.match(read(codexSkill), /WORKER_UNAVAILABLE.*node src\/install\.mjs --global --apply/);
+  for (const skill of [agSkill, codexSkill]) assert.match(read(skill), /install\.cmd.*install\.cmd --wsl Ubuntu/);
   assert.match(read(codexSkill), /gemini-4-hydrogen.*observedModel/);
   assert.deepEqual(planInstall(link, options).updates, []);
 

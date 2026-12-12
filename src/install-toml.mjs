@@ -1,6 +1,5 @@
 import { must } from './config.mjs';
 
-const target = ['mcp_servers', 'project-desktop-bridge'];
 const prefixOf = (prefix, key) => prefix.every((part, i) => part === key[i]);
 const keyOf = parts => JSON.stringify(parts);
 const encodeKey = part => /^[A-Za-z0-9_-]+$/.test(part) ? part : JSON.stringify(part);
@@ -108,7 +107,7 @@ function* inlineEntries(tokens) {
   if (start < tokens.length) yield tokens.slice(start);
 }
 
-function scan(text) {
+function scan(text, target) {
   const fields = new Map();
   const root = { parts: [], tail: text.startsWith('\uFEFF') ? 1 : 0 };
   const tables = new Map([[keyOf([]), root]]);
@@ -192,19 +191,30 @@ function editValue(edits, tokens, expected) {
   }
 }
 
-export function planCodexToml(source, command, args, env, update) {
+export function planCodexToml(source, command, args, env, update, { relay = false } = {}) {
+  const target = ['mcp_servers', relay ? 'codex-native-relay' : 'project-desktop-bridge'];
   const text = source ?? '';
   const newline = text.includes('\r\n') ? '\r\n' : '\n';
-  const { fields, tables, inline, exists } = scan(text);
+  const { fields, tables, inline, exists } = scan(text, target);
+  const field = name => fields.get(keyOf([...target, name]));
+  must(!field('url'), 'MCP_CONFIG_CONFLICT', target[1] + ' is already configured as an HTTP server');
   const managed = [[['command'], command], [['args'], args],
     ...Object.entries(env).map(([key, value]) => [['env', key], value])];
+  if (relay) {
+    const previous = field('env_vars');
+    const vars = previous ? arrayStrings(previous)?.map(item => item.value) : [];
+    if (!vars) formatError('codex-native-relay.env_vars must be a string array');
+    if (!vars.includes('CODEX_APP_TOOLS_PIPE_PATH')) vars.push('CODEX_APP_TOOLS_PIPE_PATH');
+    managed.push([['env_vars'], vars]);
+  }
   const changes = [];
   const edits = [];
   const additions = new Map();
   if (!exists && !inline.has(keyOf(['mcp_servers'])) && !fields.has(keyOf(['mcp_servers']))) {
-    const lines = ['[mcp_servers.project-desktop-bridge]', 'command = ' + JSON.stringify(command),
-      'args = ' + JSON.stringify(args), 'startup_timeout_sec = 20', 'tool_timeout_sec = 35'];
-    if (Object.keys(env).length) lines.push('', '[mcp_servers.project-desktop-bridge.env]',
+    const lines = ['[' + target.join('.') + ']',
+      ...managed.filter(([key]) => key.length === 1).map(([key, value]) => key[0] + ' = ' + JSON.stringify(value)),
+      'startup_timeout_sec = 20', 'tool_timeout_sec = 35'];
+    if (Object.keys(env).length) lines.push('', '[' + target.join('.') + '.env]',
       ...Object.entries(env).map(([key, value]) => encodeKey(key) + ' = ' + JSON.stringify(value)));
     const separator = !text || text === '\uFEFF' || text.endsWith(newline + newline) ? '' : text.endsWith(newline) ? newline : newline + newline;
     return { text: text + separator + lines.join(newline) + newline,

@@ -13,6 +13,7 @@ description: >-
 
 - **对称 MCP 工具（5 个）**：`bridge_list_chats`、`bridge_read_chat`、`bridge_submit`、`bridge_get_job`、`bridge_wait_job`。
 - **全局 Sidecar** 每个环境安装一次，执行本机动态任务和后台回传。Antigravity → Codex 的 `inline` 请求也可由 MCP 直接推进。SQLite 只为任务保存本次匹配的目录和项目标识。
+- 首次安装或更新，在 Windows 的桥仓库中运行 `.\install.cmd`，需要同时配置 Ubuntu 时用 `.\install.cmd --wsl Ubuntu`，按实际发行版替换名称。安装后重启两个客户端。
 - **Stop Hook**：监听配对工作区空闲事件，提前唤醒 Sidecar 对账。
 - **双环境隔离**：Windows 本地项目与 Ubuntu WSL 远程项目各自独立注册、独立存储状态，互不混用。
 

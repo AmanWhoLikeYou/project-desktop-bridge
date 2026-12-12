@@ -74,11 +74,12 @@ async function fixture(t) {
   mkdirSync(path.dirname(transcript), { recursive: true });
   writeFileSync(transcript, JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'fixture text' }) + '\n');
 
-  const relay = { projects: [codex], operations: [], writes: [], create: null };
+  const relay = { projects: [codex], operations: [], timeouts: new Map(), writes: [], create: null };
   class NativeDesktopRelay {
     async requestDesktop(operation, args, options) {
       await options.beforeSend?.();
       relay.operations.push(operation);
+      relay.timeouts.set(operation, options.timeoutMs);
       if (operation === 'list_projects') return { result: { projects: relay.projects } };
       if (operation === 'list_threads') return { result: { threads: [...snapshots.values()].map(row => row.thread) } };
       if (operation === 'read_thread') return { result: snapshots.get(args.threadId) };
@@ -123,6 +124,19 @@ async function fixture(t) {
 }
 
 const task = () => ({ target: { title: 'Bridge test' }, prompt: 'Return the receipt', requestId: randomUUID() });
+
+test('only recoverable Codex reads wait through the 2.7.11 relay reconnect window', async t => {
+  const { desktop, registered, relay } = await fixture(t);
+  const { chats } = await desktop.list(registered, 'codex', account);
+  await desktop.read(registered, 'codex', chats[0].id, account);
+  await desktop.send(registered, 'codex', task().target, 'Check the relay', account);
+  for (const op of ['list_projects', 'read_thread']) {
+    assert.ok(relay.timeouts.get(op) > 30000 && relay.timeouts.get(op) < 35000);
+  }
+  assert.equal(relay.timeouts.get('list_threads'), 10000);
+  assert.equal(relay.timeouts.get('create_thread'), 45000);
+  assert.equal(relay.writes.length, 1);
+});
 
 test('global worker recovers an inline Antigravity job after restart without registration or duplicate sends', async t => {
   const f = await fixture(t);
