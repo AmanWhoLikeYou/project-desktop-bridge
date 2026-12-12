@@ -1,106 +1,70 @@
 # Project Desktop Bridge
 
-> 让 **Antigravity** 与 **Codex Desktop** 在同一项目的各自原生聊天中安全、可视、可控地双向协作。
+在 **Codex Desktop** 和 **Antigravity Desktop** 之间新建聊天、续派、读取记录和回传结果。两端在各自的原生聊天中运行，用户可在客户端查看并接管。Windows 和 Ubuntu WSL 分开安装、匹配和保存任务。
 
-## 为什么做这个工具
+## 快速开始
 
-同时使用 Antigravity 和 Codex Desktop 开发同一个项目时，通常会遇到三类痛点：
+需要 Node.js 24+、已登录的两个桌面客户端和兼容的 `@minhspark/codex-mcp-bridge`（稳定版 `>=2.7.8 <3.0.0`）。请先配置上游 Codex Native Relay。非默认安装位置可用 `PROJECT_BRIDGE_UPSTREAM` 指定包的绝对目录。MCP SDK 和 Zod 优先使用本项目依赖，也可从上游解析。
 
-- **人工搬运上下文成本高**：在两个桌面端之间反复复制需求、代码定位、评审意见和验收结果。
-- **后台 CLI 不可视、不可控**：纯命令行后台代理无法在桌面端看到过程、无法中途审批或插话接管，也难以灵活指定桌面端模型和推理档位。
-- **缺少可靠的工程兜底**：多轮派工容易出现并发改同一聊天撞车、网络/中继超时丢包导致重复派发，或者跨项目串台。
-
-`project-desktop-bridge` 通过原生桌面通道与持久化作业队列，把双端协作变成“一句话发起、原生界面实时可见、支持多轮交叉讨论”的标准工作流。
-
-## 核心能力
-
-- **按共享源码目录自动匹配（免逐个手工配对）**：调用工具省略 `linkId` 时，自动按同一物理目录和同宿主机匹配对端项目；多目录歧义时返回候选列表供确认，绝不盲猜。
-- **原生桌面聊天双向协作**：支持列举聊天、读取上下文、默认新建原生聊天或续派已有聊天，所有执行过程都在各自桌面客户端实时可见，支持人工随时审批与接管。
-- **同一任务内多轮来回协作**：默认 `inline` 模式配合状态查询与定时唤醒，可在单次对话内连续发起多轮“分析 → 实现 → 审阅 → 修复”闭环。
-- **Codex 模型与推理档位控制**：发往 Codex 的任务由 MCP 工具级默认使用 `gpt-6.2-sol` 与 `xhigh`（极高），支持按次覆盖或通过环境变量统一调整。
-- **可靠的状态机与并发隔离**：基于本地 SQLite 持久化任务、单目标聊天占用锁（防并发撞车）、幂等 `requestId` 校验与 `delivery_unknown` 自动对账恢复。
-- **Windows 本地与 Ubuntu WSL 隔离支持**：两套环境独立登记与存储状态，互不混用。
-
-## 组成部分
-
-| 组件 | 作用 | 源码位置 |
-| :--- | :--- | :--- |
-| **对称 MCP 服务（5 个工具）** | 提供 `bridge_list_chats`、`bridge_read_chat`、`bridge_submit`、`bridge_get_job`、`bridge_wait_job`；未配对项目自动驱动 Antigravity → Codex `inline` 队列 | [src/main.mjs](src/main.mjs)、[src/desktop.mjs](src/desktop.mjs) |
-| **SQLite 状态库与作业引擎** | 管理配对记录、任务状态机、目标聊天占用锁、丢包恢复与幂等指纹校验 | [src/store.mjs](src/store.mjs)、[src/worker.mjs](src/worker.mjs)、[src/transcript.mjs](src/transcript.mjs) |
-| **Antigravity 项目 Sidecar** | 为已配对项目托管后台心跳、Codex → Antigravity 反向派工与 `notify` 回执推送 | [src/main.mjs](src/main.mjs)、[src/install.mjs](src/install.mjs) |
-| **Stop Hook** | 捕获 Antigravity 工作区空闲事件，提前唤醒 Sidecar 完成对账 | [src/main.mjs](src/main.mjs)、[src/store.mjs](src/store.mjs) |
-| **双端专用 Skill** | 规范 Antigravity 与 Codex 的自动匹配、默认新建聊天、档位映射与弹窗确认流程 | [Antigravity Skill](skills/antigravity/project-desktop-bridge/SKILL.md)、[Codex Skill](skills/codex/project-desktop-bridge/SKILL.md) |
-| **上游适配与 WSL 网关** | 校验 `@minhspark/codex-mcp-bridge` 接口契约，桥接 Ubuntu WSL 与 Windows 桌面中继 | [src/upstream.mjs](src/upstream.mjs)、[src/wsl.mjs](src/wsl.mjs)、[src/wsl-native.mjs](src/wsl-native.mjs) |
-
-## 从下载到使用
-
-### 1. 环境准备
-
-- Windows（以及可选的 Ubuntu WSL）
-- **Node.js 24+**
-- 已安装并登录 **Antigravity** 与 **Codex Desktop**
-- 本机已安装兼容版本的 `@minhspark/codex-mcp-bridge`（`>=2.7.8 <3.0.0`；若不在全局默认路径，可通过环境变量 `PROJECT_BRIDGE_UPSTREAM` 指定其绝对路径）
-
-### 2. 下载与安装依赖
+每个环境执行一次以下步骤，已有配置请先看预览。更新配置会备份被替换文件，保留其他服务和旧配对。若自行修改过同名 Skill，请先合并修改，`--update` 会以仓库版本覆盖同名 Skill。
 
 ```powershell
-git clone https://github.com/AmanWhoLikeYou/project-desktop-bridge.git
-cd project-desktop-bridge
 npm install
+node src/install.mjs --global --update
+node src/install.mjs --global --update --apply
+node src/main.mjs status
 ```
 
-### 3. 首次配对与全局安装
+- 在 Antigravity 的 Plugins → Installed → MCP Servers 中重启 `project-desktop-bridge`，确认显示 5 个工具。在 Codex 新开聊天使用新版工具，若仍有旧描述请重载客户端。
+- 确认同一环境的 Antigravity 已打开并启用全局 Sidecar。`status` 的 `available` 表示最近 120 秒内收到心跳，`pendingRoutes` 是还有待处理任务的动态路径数。心跳并不能证明一次真实投递成功。
+- 在两边保存同一个物理源码目录即可协作。Windows 和 Ubuntu 要在各自宿主机内匹配，Ubuntu 远程项目需要与 Windows 中继使用同一个 Codex 账号。
 
-先选一个两端都已打开/保存的共享项目目录，执行一次配对与安装（会自动写入双端 MCP 配置、全局双端 Skill、Stop Hook 与该项目的 Sidecar，已有配置会自动备份到 `.bridge-local/`）：
+## 双向协作
 
-```powershell
-# 1) 按共享目录自动查找两端项目并登记配对（<link-id> 为自定义英文名，如 my-app）
-node src/main.mjs pair my-app "D:\path\to\your-project"
+在发起聊天中说明目标和任务，例如“请让反重力检查这个模块的边界条件，在新聊天里给出复现步骤”或“请让 Codex 用 6.3 Astra 高档位审阅当前改动”。默认新建聊天，明确要求续派时才使用目标聊天 ID。
 
-# 2) 只读预览将要修改的配置文件
-node src/install.mjs my-app
+| 能力 | Codex → Antigravity | Antigravity → Codex |
+| --- | --- | --- |
+| 按目录发现、聊天列表、历史、新建、续派 | 支持 | 支持 |
+| 同步等待与多轮协作 | 全局 Sidecar | 全局 Sidecar，MCP 也能推进 inline 任务 |
+| 异步回传 notify | 全局 Sidecar | 全局 Sidecar |
+| 标题 | ConversationService 的 title | Native Relay 的 title |
+| 模型 | 原生 ID 或 flash_lite、flash、pro | Codex 模型 ID，如 gpt-6.3-astra |
+| 推理档位 | 受支持的 Gemini 模型变体 | 中继的 thinking 字段 |
 
-# 3) 正式应用安装
-node src/install.mjs my-app --apply
+### 选择模型
+
+- 发往 Codex 时，保留默认 `gpt-6.2-sol` 和 `xhigh`，可分别通过 `PROJECT_BRIDGE_DEFAULT_CODEX_MODEL`、`PROJECT_BRIDGE_DEFAULT_CODEX_EFFORT` 覆盖。可按次传 `model: "gpt-6.3-astra"`。中继暂不接收 `persistent`。
+- 发往 Antigravity 时，省略模型使用原生默认行为。指定 `gemini-4-hydrogen` 或 `gemini-4-neon` 时可配合 `low`、`medium`、`high`、`xhigh`，桥会拼成单个原生 ID，例如 `gemini-4-hydrogen-high`。其他模型使用完整原生 ID，不传独立档位。别名和原生 ID 的可用性取决于客户端与账号，原生服务可能回退或拒绝。
+- 对 Antigravity 续派时，默认使用代理消息。指定模型时，原生 Agent API 要求 `--as-user`，聊天中会显示为用户回合，正文保留来源和任务标记。回执中的 `requestedModel` 是请求值，`observedModel` 只在原生记录提供时返回。
+
+### MCP 调用约定
+
+两个客户端都提供 `bridge_list_chats`、`bridge_read_chat`、`bridge_submit`、`bridge_get_job` 和 `bridge_wait_job`。默认省略 `linkId`。多目录候选需确认后传绝对路径 `root`，同一目录有多个目标项目时先处理重复项目。工具返回的候选不会自动触发投递。
+
+```json
+{
+  "requestId": "68f17031-20d3-48de-8e89-9d248b1aea40",
+  "target": { "title": "边界条件审查" },
+  "prompt": "请只读检查输入为空的情况，给出复现步骤。",
+  "returnMode": "inline"
+}
 ```
 
-> 已知两端项目 UUID 时，也支持四参数显式配对：`node src/main.mjs pair <link-id> <codex-project-id> <antigravity-project-id> <absolute-shared-folder>`。
+每项独立任务生成新的 UUID。续派改用 `target: { chatId }`。请求超时或 `delivery_unknown` 时查原作业，或按原参数、原 UUID 重试。收到 `notify` 的结果回合禁止再次自动派工。多轮讨论用 `inline`。
 
-### 4. 重启客户端并验证
+## 实现与运维
 
-**彻底退出并重新打开 Antigravity 和 Codex Desktop**（让双端加载新版 MCP 工具与 Skill），然后运行自检：
-
-```powershell
-# 检查配对项目、Sidecar 心跳和双端聊天连通性
-node src/main.mjs probe my-app
-
-# 运行全量自动化测试
-npm test
-```
-
-### 5. 开始协作
-
-完成首次安装后，日常使用分为两种场景：
-
-- **Antigravity → Codex 协作与双端互读（任意新项目免手工 `pair`）**
-  - 只要 Antigravity 和 Codex Desktop 保存了**同一个物理源码目录**，直接在新对话里说：
-    - 「和 Codex 一起深度分析这个模块，并多轮讨论优化方案」
-    - 「让 Codex 实现这个改动，我在旁边监工并测试」
-  - 桥会自动按源文件夹匹配对端项目、默认新建 Codex 聊天并使用 `gpt-6.2-sol` + `xhigh` 执行。
-- **Codex → Antigravity 反向派工或 `notify` 后台回传**
-  - 受 Antigravity 项目 Sidecar 机制限制，目标新项目需要先补跑一次 `pair` + `install --apply` 并保持该项目在 Antigravity 中打开。
-
-### 常用配置与运维命令
+详见 [设计与验证说明](DESIGN.md)、[Codex Skill](skills/codex/project-desktop-bridge/SKILL.md) 和 [Antigravity Skill](skills/antigravity/project-desktop-bridge/SKILL.md)。
 
 ```powershell
-# 查看已登记配对 / 排查单个作业状态
-node src/main.mjs links
+node src/main.mjs status
 node src/main.mjs job <job-id>
-
-# 更新仓库代码后，预览并同步最新的 Sidecar 与双端 Skill（保留已有自定义配置）
-node src/install.mjs my-app --update
-node src/install.mjs my-app --apply --update
+node --test
 ```
 
-- **覆盖默认 Codex 模型或档位**：在 MCP 配置的 `env` 中设置 `PROJECT_BRIDGE_DEFAULT_CODEX_MODEL`（默认 `gpt-6.2-sol`）或 `PROJECT_BRIDGE_DEFAULT_CODEX_EFFORT`（默认 `xhigh`）。
-- **Ubuntu WSL 项目**：在 Ubuntu 端使用 Node.js 24（与 Windows 保持同一 Codex 账号），在本仓库目录执行相同的 `pair` / `install --apply` / `probe` 命令即可；WSL 状态与备份独立保存在 `~/.local/state/project-desktop-bridge`。
+Windows 状态和备份位于 `.bridge-local/`，WSL 位于 `~/.local/state/project-desktop-bridge`。更新后重新运行全局安装并重载相关服务。预览再次执行应显示空变更。
+
+### 兼容旧版
+
+旧版登记与历史记录保留。仅当明确指定旧 `linkId` 时使用对应的专属 Sidecar。旧路径失效不会影响新任务的实时匹配。需要维护旧项目时可用 `node src/main.mjs links`、`node src/main.mjs probe <link-id>`、`node src/install.mjs <link-id> --update`。旧版 `pair` 命令仍可用，日常无需执行。不要把失效记录直接改绑到其他项目。

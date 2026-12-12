@@ -7,10 +7,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { assertChatScope, codexChatLimit, codexChatWindowReached, digest, directory, error, folderUris, must, sharedFolder, UUID, workspaceFolder, workspaceUris, wslHost } from './config.mjs';
+import { assertChatScope, codexChatLimit, codexChatWindowReached, desktopSidecar, digest, directory, error, folderUris, must, sharedFolder, UUID, workspaceFolder, workspaceUris, wslHost } from './config.mjs';
 import { antigravityBaseline, antigravityLastInput, antigravityPage, codexResult, codexUserText, isReturn, observeAntigravityLog } from './transcript.mjs';
 import { upstream } from './upstream.mjs';
 import { antigravityLinuxParent, conversationApi, inferWslTransport } from './wsl.mjs';
+import { conversationRequest, followUpArgs } from './options.mjs';
 
 const execute = promisify(execFile);
 const skippedSources = new Set(['CLI', 'VSCODE', 'VISUAL_STUDIO', 'SDK', 'PYTHON_SDK'].map(name => `CORTEX_TRAJECTORY_SOURCE_${name}`));
@@ -149,7 +150,7 @@ ${includePaths
 }
 
 export async function createDesktop({ home = homedir(), modules, sidecarGuard, remoteDispatch = inferWslTransport(),
-  run = execute, transcriptBytes } = {}) {
+  run = execute, transcriptBytes, globalWorker = false, conversation = conversationApi } = {}) {
   const { native, creationReceipts, accounts, codexSender, agConfig, processEvidence } = modules ?? await upstream().desktop();
   const relay = new native.NativeDesktopRelay({ socketPath: native.desktopTaskSocketPath(), accountSocketPath: native.accountRelaySocketPath() });
   const agHome = path.join(home, '.gemini');
@@ -254,9 +255,22 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
 
   async function validateLink(link, fingerprint = account()) {
     must(link.codex.hostId === hostId, 'HOST_MISMATCH', 'The project link belongs to a different host');
-    const [codex, antigravity] = await Promise.all([dispatch('list_projects', {}, fingerprint, { link }), agProject(link.antigravity.projectId)]);
+    if (link.dynamic) {
+      const expected = makeLink(undefined, link.root, link.codex, link.antigravity.projectId);
+      must(link.id === expected.id, 'PROJECT_SCOPE_CHANGED', 'The automatic route identity changed');
+    }
+    let codex, antigravity;
+    try {
+      [codex, antigravity] = await Promise.all([dispatch('list_projects', {}, fingerprint, { link }), agProject(link.antigravity.projectId)]);
+    } catch (cause) {
+      if (link.dynamic && ['ENOENT', 'WORKSPACE_UNAVAILABLE'].includes(cause.code)) {
+        throw error('PROJECT_SCOPE_CHANGED', 'The original shared project is no longer available', 'not_sent');
+      }
+      throw cause;
+    }
     const matches = (codex.projects ?? []).filter(row => row.projectId === link.codex.projectId && onHost(row));
     must(matches.length === 1, 'PROJECT_SCOPE_CHANGED', 'The saved Codex project is missing or ambiguous');
+    must(!link.dynamic || !antigravity.generatedSidecar, 'PROJECT_SCOPE_CHANGED', 'A generated Sidecar cannot be a destination');
     const root = sharedFolder(link.root.path, [directory(matches[0].path).path], antigravity.roots);
     must(root.identity === link.root.identity, 'PROJECT_SCOPE_CHANGED', 'The original shared directory was replaced');
     return { codex: matches[0], antigravity };
@@ -340,13 +354,7 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
     return (await readCodexSource(meta, link, fingerprint)).origin;
   }
 
-  function registeredMatch(links, roots, accepts) {
-    const matches = links.filter(link => link.codex.hostId === hostId && roots.includes(link.root.path) && accepts(link));
-    return matches.length ? selectProject(matches, roots, matches.map(link => ({ ...projectCandidate(link.root, link.codex,
-      link.antigravity.projectId), linkId: link.id }))) : null;
-  }
-
-  async function resolveSource(provider, meta, links, fingerprint, selected) {
+  async function resolveSource(provider, meta, fingerprint, selected) {
     if (provider === 'antigravity') {
       const verified = await readAgSource(meta);
       const { row, folders } = verified;
@@ -355,21 +363,16 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       const root = selected === undefined ? null : directory(selected);
       must(!root || activeRoots.includes(root.path), 'CHAT_OUT_OF_SCOPE', 'The selected folder is outside the active Antigravity workspace');
       const roots = root ? [root.path] : activeRoots;
-      let link = registeredMatch(links, roots, candidate => candidate.antigravity.projectId === row.projectId);
-      if (!link) {
-        const candidates = await matchingCodexProjects(root ? [root] : roots.map(directory), fingerprint);
-        const match = selectProject(candidates, roots, candidates.map(candidate => projectCandidate(candidate.root, candidate.codex, row.projectId)),
-          'Codex Desktop has no saved project for the Antigravity source folders');
-        link = makeLink(undefined, match.root, match.codex, row.projectId);
-      }
+      const candidates = await matchingCodexProjects(root ? [root] : roots.map(directory), fingerprint);
+      const match = selectProject(candidates, roots, candidates.map(candidate => projectCandidate(candidate.root, candidate.codex, row.projectId)),
+        'Codex Desktop has no saved project for the Antigravity source folders');
+      const link = makeLink(undefined, match.root, match.codex, row.projectId);
       return { link, origin: agOrigin(verified, link) };
     }
     const { thread, origin } = await readCodexSource(meta, null, fingerprint);
     const root = directory(thread.cwd);
     must(selected === undefined || directory(selected).path === root.path, 'CHAT_OUT_OF_SCOPE', 'The selected folder differs from the source Codex workspace');
-    const registered = registeredMatch(links, [root.path], () => true);
-    if (registered) assertChatScope(registered, 'codex', { ...thread, roots: [root.path], projectId: thread.projectId ?? registered.codex.projectId });
-    const link = registered ?? await matchPair(root, fingerprint, { codexProjectId: thread.projectId });
+    const link = await matchPair(root, fingerprint, { codexProjectId: thread.projectId });
     return { link, origin: remoteDispatch ? await source(provider, meta, link, fingerprint) : origin };
   }
 
@@ -378,8 +381,9 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       'ANTIGRAVITY_SIDECAR_REQUIRED', 'Open Antigravity with this project sidecar enabled');
     await sidecarGuard();
     const config = await agConfig.readAntigravityConfigurationJson(path.join(agHome, 'config', 'config.json'));
-    const assignment = config.sidecars?.[`project-bridge-${link.id}`];
-    must(assignment?.enabled === true && assignment.projectId === link.antigravity.projectId, 'SIDECAR_PROJECT_CHANGED', 'Sidecar is not assigned to the paired Antigravity project');
+    const assignment = config.sidecars?.[globalWorker ? desktopSidecar : `project-bridge-${link.id}`];
+    must(assignment?.enabled === true && (globalWorker ? link.dynamic : assignment.projectId === link.antigravity.projectId),
+      'SIDECAR_PROJECT_CHANGED', 'Sidecar is disabled or not assigned to this route');
   }
 
   async function agCommand(link, operation, ...args) {
@@ -398,9 +402,9 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
   async function verifyAgNative(link, id) {
     const before = agChat(link, id);
     must(before.status === idleStatus, 'TARGET_BUSY', 'The Antigravity target is busy');
-    if (remoteDispatch) {
+    if (globalWorker || remoteDispatch) {
       await validateSidecar(link);
-      const result = await conversationApi('GetConversation', { conversationId: id });
+      const result = await conversation('GetConversation', { conversationId: id });
       const chat = result.conversation ?? result;
       must(chat.id === id && chat.metadata?.projectId === link.antigravity.projectId, 'CHAT_OUT_OF_SCOPE', 'The Antigravity API reported a different project');
       must(chat.state?.runState === 'RUN_STATE_IDLE', 'TARGET_BUSY', 'The Antigravity target became busy');
@@ -481,17 +485,18 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       if (target.chatId) {
         await verifyAgNative(link, target.chatId);
         await check();
-        await agCommand(link, 'send-message', target.chatId, prompt);
+        await agCommand(link, ...followUpArgs(target.chatId, prompt, options.model));
         return { chatId: target.chatId };
       }
-      if (remoteDispatch) {
+      if (globalWorker || remoteDispatch) {
         await validateSidecar(link);
-        const result = await conversationApi('CreateConversation', { projectId: link.antigravity.projectId, title: target.title, prompt: [{ text: prompt }] });
+        const result = await conversation('CreateConversation', conversationRequest(link, target, prompt, options.model));
         const chat = result.conversation ?? result;
         if (!UUID.test(chat.id) || chat.metadata?.projectId !== link.antigravity.projectId) throw error('ANTIGRAVITY_CREATION_UNKNOWN', 'Conversation API did not confirm the paired project', 'unknown');
         return { chatId: chat.id };
       }
-      const result = await agCommand(link, 'new-conversation', prompt);
+      const result = await agCommand(link, 'new-conversation', '--title=' + target.title,
+        ...(options.model ? ['--model=' + options.model] : []), prompt);
       const id = result.conversationId ?? result.conversation_id ?? result.response?.conversationId ?? result.response?.conversation_id ?? result.payload?.conversationId ?? result.payload?.conversation_id;
       if (!UUID.test(id)) throw error('ANTIGRAVITY_CREATION_UNKNOWN', 'Agent API did not return a confirmed chat ID', 'unknown');
       return { chatId: id };

@@ -32,7 +32,8 @@ function parseAntigravityRecord(line) {
     if (match) return { index: item.step_index, role: 'handoff', text: match[1] };
   }
   if (item.type === 'PLANNER_RESPONSE' && item.source === 'MODEL' && item.status === 'DONE' && typeof item.content === 'string') {
-    return { index: item.step_index, role: 'assistant', text: item.content, finalCandidate: !item.tool_calls?.length };
+    return { index: item.step_index, role: 'assistant', text: item.content, finalCandidate: !item.tool_calls?.length,
+      ...(typeof item.model === 'string' ? { model: item.model.slice(0, 128) } : {}) };
   }
   return null;
 }
@@ -227,7 +228,8 @@ export function codexResult(turns, marker, nativeTurnId) {
   if (!turn) return null;
   const id = turn.id;
   const result = (turn.items ?? []).filter(item => item.type === 'agentMessage' && item.phase === 'final_answer' && typeof item.text === 'string').at(-1)?.text;
-  if (turn.status === 'completed') return { state: 'completed', nativeTurnId: id, result: result ?? '' };
+  if (turn.status === 'completed') return { state: 'completed', nativeTurnId: id, result: result ?? '',
+    ...(typeof turn.model === 'string' ? { observedModel: turn.model.slice(0, 128) } : {}) };
   if (['failed', 'interrupted'].includes(turn.status)) return { state: turn.status, nativeTurnId: id, result: result ?? '' };
   return { state: 'running', nativeTurnId: id };
 }
@@ -239,7 +241,7 @@ function advanceExecution(execution, row, marker) {
   if (!execution || execution.closed) return execution;
   if (isInput(row)) return { ...execution, closed: true };
   if (row.index > execution.inputIndex) {
-    return { ...execution, response: row.role === 'assistant' && row.finalCandidate ? row.text : undefined };
+    return { ...execution, response: row.role === 'assistant' && row.finalCandidate ? row.text : undefined, model: row.model };
   }
   return execution;
 }
@@ -248,7 +250,8 @@ function executionResult(execution, idle, active) {
   if (!execution) return null;
   if (execution.ambiguous) return { state: 'delivery_unknown', reason: 'The transcript repeats the task marker' };
   const nativeTurnId = String(execution.inputIndex);
-  if (idle && execution.response !== undefined) return { state: 'completed', nativeTurnId, result: execution.response };
+  if (idle && execution.response !== undefined) return { state: 'completed', nativeTurnId, result: execution.response,
+    ...(execution.model ? { observedModel: execution.model } : {}) };
   return { state: 'running', nativeTurnId, active: active && !execution.closed };
 }
 

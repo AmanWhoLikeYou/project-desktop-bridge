@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { digest, must, stateDir, wslHost } from './config.mjs';
+import { desktopSidecar, desktopWorker, digest, must, stateDir, wslHost } from './config.mjs';
 import { planCodexToml } from './install-toml.mjs';
 import { installedLink } from './store.mjs';
 
@@ -87,16 +87,22 @@ function planSkill(saved, expected, label, update) {
 }
 
 export function planInstall(link, { home = homedir(), runtime = process.execPath, host = wslHost, update = false, repairAssignment = false } = {}) {
-  const { id } = link;
-  must(/^[a-z][a-z0-9-]{0,39}$/.test(id ?? ''), 'INVALID_LINK', 'Choose a registered project link');
+  const global = link === null;
+  const id = global ? desktopWorker : link.id;
+  must(global || /^[a-z][a-z0-9-]{0,39}$/.test(id ?? ''), 'INVALID_LINK', 'Choose a registered project link');
   const agConfig = path.join(home, '.gemini', 'config');
   const codexFile = path.join(home, '.codex', 'config.toml');
   const settings = path.join(agConfig, 'config.json');
   const mcp = path.join(agConfig, 'mcp_config.json');
   const hooksFile = path.join(agConfig, 'hooks.json');
-  const sidecarId = 'project-bridge-' + id;
+  const sidecarId = global ? desktopSidecar : 'project-bridge-' + id;
   const sidecar = path.join(agConfig, 'sidecars', sidecarId, 'sidecar.json');
   const linuxEnv = host ? { PROJECT_BRIDGE_WSL_DISTRO: host.slice('remote-wsl:'.length) } : {};
+  // The desktop hosts cache MCP processes. A code change must invalidate their
+  // launch configuration as well as the Sidecar's display revision.
+  const revision = digest(['config', 'desktop', 'main', 'options', 'store', 'transcript', 'upstream', 'worker', 'wsl', 'wsl-native']
+    .map(file => readNormalized(new URL('./' + file + '.mjs', import.meta.url)))).slice(0, 10);
+  const mcpEnv = global ? { ...linuxEnv, PROJECT_BRIDGE_REVISION: revision } : linuxEnv;
   const updates = [];
   const add = (file, before, after, fields) => {
     if (before !== after) updates.push({ file, before, after, fields });
@@ -106,12 +112,12 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   };
 
   const savedCodex = read(codexFile);
-  const codex = planCodexToml(savedCodex, runtime, [entrypoint, 'mcp', 'codex'], linuxEnv, update);
+  const codex = planCodexToml(savedCodex, runtime, [entrypoint, 'mcp', 'codex'], mcpEnv, update);
   add(codexFile, savedCodex, codex.text, codex.fields);
 
   const savedMcp = read(mcp);
   const mcpConfig = parse(savedMcp);
-  const mcpFields = planMcp(mcpConfig, { command: runtime, args: [entrypoint, 'mcp', 'antigravity'], ...(host ? { env: linuxEnv } : {}) }, update);
+  const mcpFields = planMcp(mcpConfig, { command: runtime, args: [entrypoint, 'mcp', 'antigravity'], ...(host || global ? { env: mcpEnv } : {}) }, update);
   addJson(mcp, savedMcp, mcpConfig, mcpFields);
 
   const savedHooks = read(hooksFile);
@@ -121,10 +127,8 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   addJson(hooksFile, savedHooks, hooksConfig, hookFields);
 
   const savedSidecar = read(sidecar);
-  const revision = digest(['config', 'desktop', 'main', 'store', 'transcript', 'upstream', 'worker', 'wsl', 'wsl-native']
-    .map(file => readFileSync(new URL('./' + file + '.mjs', import.meta.url), 'utf8'))).slice(0, 10);
   const sidecarEntry = parse(savedSidecar);
-  const label = 'Project Desktop Bridge (' + id + ')';
+  const label = 'Project Desktop Bridge (' + (global ? 'global' : id) + ')';
   must(object(sidecarEntry) && (savedSidecar === null || typeof sidecarEntry.display_name === 'string' && sidecarEntry.display_name.startsWith(label)),
     'SIDECAR_CONFIG_CONFLICT', 'This sidecar name is already in use');
   const sidecarFields = [];
@@ -145,12 +149,13 @@ export function planInstall(link, { home = homedir(), runtime = process.execPath
   agSettings.sidecars ??= {};
   const current = agSettings.sidecars[sidecarId];
   must(current === undefined || object(current), 'SIDECAR_CONFIG_CONFLICT', 'The Antigravity bridge sidecar settings must be an object');
-  if (current?.projectId && current.projectId !== link.antigravity.projectId) {
+  if (!global && current?.projectId && current.projectId !== link.antigravity.projectId) {
     const generated = parse(read(path.join(agConfig, 'projects', current.projectId + '.json')));
     must(repairAssignment && savedSidecar !== null && generated.id === current.projectId && generated.name === sidecarId,
       'SIDECAR_PROJECT_CONFLICT', 'This sidecar ID is assigned to another project');
   }
-  agSettings.sidecars[sidecarId] = { schemaVersion: 1, ...current, enabled: true, projectId: link.antigravity.projectId };
+  agSettings.sidecars[sidecarId] = { schemaVersion: 1, ...current, enabled: true,
+    ...(global ? {} : { projectId: link.antigravity.projectId }) };
   const settingsFields = Object.entries(agSettings.sidecars[sidecarId]).filter(([key, value]) => !equal(current?.[key], value))
     .map(([key]) => 'sidecars.' + sidecarId + '.' + key);
   addJson(settings, savedSettings, agSettings, settingsFields);
@@ -220,9 +225,9 @@ if (import.meta.main) {
   try {
     const [id, ...flags] = process.argv.slice(2);
     must(flags.every(flag => ['--apply', '--update', '--repair-assignment'].includes(flag)), 'INSTALL_ARGUMENT',
-      'Use node src/install.mjs <link-id> [--apply] [--update] [--repair-assignment]');
-    const link = installedLink(id ?? '');
-    must(link, 'LINK_NOT_FOUND', 'Register the project pair before installing its sidecar');
+      'Use node src/install.mjs --global|<link-id> [--apply] [--update] [--repair-assignment]');
+    const link = id === '--global' ? null : installedLink(id ?? '');
+    must(id === '--global' || link, 'LINK_NOT_FOUND', 'Use --global for live discovery, or specify a registered link');
     const apply = flags.includes('--apply');
     const { updates, hook } = planInstall(link, { update: flags.includes('--update'), repairAssignment: flags.includes('--repair-assignment') });
     const backup = apply ? applyInstall(updates) : undefined;

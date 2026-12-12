@@ -1,5 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { codexEfforts, defaultCodexEffort, defaultCodexModel, must, other } from './config.mjs';
+import { desktopWorker, must, other } from './config.mjs';
+import { targetOptions } from './options.mjs';
 import { finalStates } from './store.mjs';
 import { returnMarker, taskMarker } from './transcript.mjs';
 
@@ -14,6 +15,7 @@ const afterRetry = () => Date.now() + retryDelay;
 const preDispatch = exception => exception.deliveryState === 'not_sent' || (exception.deliveryState !== 'unknown' &&
   (exception.reachedCompanion === false || (exception.sent === false && exception.reachedCompanion !== true)));
 const retryable = new Set(['TARGET_BUSY', 'RELAY_TIMEOUT', 'RELAY_UNREACHABLE', 'ANTIGRAVITY_SIDECAR_REQUIRED']);
+const invalidScope = new Set(['PROJECT_SCOPE_CHANGED', 'HOST_MISMATCH', 'CHAT_OUT_OF_SCOPE', 'WSL_PROJECT_SCOPE', 'WSL_HOST_MISMATCH']);
 const waiting = new Set(['waitingOnApproval', 'waitingOnUserInput']);
 const acceptedStates = new Set(['accepted', 'running', 'needs_input']);
 const diagnosis = exception => ({ code: exception.code ?? 'DESKTOP_ERROR', reason: exception.message.slice(0, 600) });
@@ -21,29 +23,35 @@ const sameDiagnostic = (left, right) => left?.code === right.code && left?.reaso
 const boundTurn = (job, chatId = job.targetChatId ?? job.target.chatId, turnId = job.nativeTurnId) =>
   Boolean(turnId || (chatId && acceptedStates.has(job.state)));
 
-export function drivesInline(link, origin, returnMode) {
+function canAssist(link, origin, returnMode) {
   return link.dynamic === true && origin.provider === 'antigravity' && returnMode === 'inline';
+}
+
+export function workerOnline(store, id = desktopWorker) {
+  const seen = store.lastHeartbeat(id);
+  return seen !== null && Date.now() - seen < 120000;
+}
+
+// Normally the global Sidecar drives both directions. Keep the old inline
+// recovery path for pre-upgrade jobs and hosts without a live Sidecar.
+export function drivesInline(store, link, job) {
+  return canAssist(link, job.origin, job.returnMode) && (!job.route || !workerOnline(store));
 }
 
 export async function submitJob(store, desktop, link, origin, account, input) {
   must(!origin.resultTurn, 'RESULT_LOOP', 'A completion notification cannot dispatch another request');
   must(!input.prompt.includes('\0'), 'INVALID_PROMPT', 'A prompt cannot contain NUL');
   const provider = other(origin.provider);
-  must(provider === 'codex' || (input.model === undefined && input.effort === undefined),
-    'UNSUPPORTED_OPTION', 'Model and effort settings are available only for Codex targets');
   const returnMode = input.returnMode ?? 'inline';
-  const model = provider === 'codex' ? (input.model ?? defaultCodexModel).trim() : undefined;
-  const effort = provider === 'codex' ? input.effort ?? defaultCodexEffort : undefined;
-  must(model === undefined || model.length > 0, 'INVALID_MODEL', 'A model name cannot be empty');
-  must(effort === undefined || codexEfforts.includes(effort), 'INVALID_EFFORT', 'Choose a supported Codex reasoning effort');
+  const { model, effort } = targetOptions(provider, input);
   const job = { target: input.target, prompt: input.prompt, requestId: input.requestId, linkId: link.id, returnMode, model, effort,
-    origin: { provider: origin.provider, id: origin.id }, account, ...(link.dynamic ? { hostId: link.codex.hostId } : {}) };
+    origin: { provider: origin.provider, id: origin.id }, account, ...(link.dynamic ? { hostId: link.codex.hostId, route: link } : {}) };
   // Receipts created before the MCP supplied defaults still accept the original request.
   const saved = store.existingRequest(job, provider === 'codex' ? { model: input.model, effort: input.effort } : undefined);
   if (saved) return publicJob(saved);
-  if (!drivesInline(link, origin, returnMode)) {
-    must(Date.now() - (store.lastHeartbeat(link.id) ?? 0) < 120000, 'WORKER_UNAVAILABLE', link.dynamic
-      ? 'This operation requires a project Sidecar. Run node src/main.mjs pair <link-id> <shared-folder>, then node src/install.mjs <link-id> --apply.'
+  if (!canAssist(link, origin, returnMode)) {
+    must(workerOnline(store, link.dynamic ? desktopWorker : link.id), 'WORKER_UNAVAILABLE', link.dynamic
+      ? 'Open Antigravity on this host with the global project-desktop-bridge Sidecar enabled. Install once with node src/install.mjs --global --apply.'
       : 'The paired Antigravity Sidecar has not started');
   }
   if (input.target.chatId) await desktop.read(link, provider, input.target.chatId, account, { limit: 1 }).catch(exception => {
@@ -102,7 +110,8 @@ function recordObservation(store, job, { chatId, outcome, active, idle, transcri
   if (terminal || active) {
     state = outcome.state;
     changes = { ...binding, ...observation, retryAt: null, idleDeadline: null, reconcileDeadline: null,
-      ...(terminal ? { result: outcome.result, returnState: job.returnMode === 'notify' ? 'pending' : job.returnState } : {}),
+      ...(terminal ? { result: outcome.result, observedModel: outcome.observedModel,
+        returnState: job.returnMode === 'notify' ? 'pending' : job.returnState } : {}),
       ...(job.state === 'delivery_unknown' ? { recovered: true, diagnostic: null } : {}) };
   } else {
     const idleDeadline = idle ? job.idleDeadline ?? now + idleGrace : null;
@@ -239,9 +248,18 @@ async function deliverResult(store, desktop, link, job) {
   }
 }
 
-export async function workOnce(store, desktop, link) {
-  const jobs = store.pending(link.id).filter(job => !link.dynamic || drivesInline(link, job.origin, job.returnMode));
-  const stopHints = new Map(store.takeHookEvents(link.id)
+export async function workDesktop(store, desktop) {
+  const hints = store.takeHookEvents(desktopWorker);
+  for (const route of store.pendingRoutes()) {
+    await workOnce(store, desktop, route, hints);
+  }
+}
+
+export async function workOnce(store, desktop, link, desktopHints) {
+  // An MCP process can help inline Codex work but can never issue Antigravity writes.
+  const jobs = store.pending(link.id).filter(job => !link.dynamic || (desktopHints
+    ? job.route?.id === link.id : drivesInline(store, link, job)));
+  const stopHints = new Map((desktopHints ?? store.takeHookEvents(link.id))
     .filter(event => event.fully_idle && Date.now() - event.observed < stopHintLifetime)
     .map(event => [event.conversation, event.observed]));
   for (const job of jobs) {
@@ -281,7 +299,10 @@ export async function workOnce(store, desktop, link) {
       recordObservation(store, checking, match);
     } catch (exception) {
       const details = diagnosis(exception);
-      if (checking.state === 'queued' || finalStates.has(checking.state)) {
+      if (checking.state === 'queued' && invalidScope.has(details.code)) {
+        // A rematched folder is a new destination. Never forward a queued task or its receipt there.
+        store.update(checking, 'failed', { diagnostic: details, retryAt: null });
+      } else if (checking.state === 'queued' || finalStates.has(checking.state)) {
         store.update(checking, checking.state, retryChanges(checking, details));
       } else {
         recordObservation(store, checking, undefined, details);
@@ -303,5 +324,6 @@ export function publicJob(job) {
   const { id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic,
     observationState, lastObservedAt } = job;
   return { jobId: id, state, seq, targetChatId, nativeTurnId, result, returnState, recovered, diagnostic, workerDiagnostic, returnDiagnostic,
+    ...(job.model ? { requestedModel: job.model } : {}), ...(job.observedModel ? { observedModel: job.observedModel } : {}),
     ...(observationState === undefined ? {} : { observationState }), ...(lastObservedAt === undefined ? {} : { lastObservedAt }) };
 }

@@ -43,6 +43,23 @@ function fixture(t) {
     codexSkill: path.join(home, '.codex', 'skills', mcpName, 'SKILL.md') };
 }
 
+test('one global installation needs no registered link and preserves generated and legacy assignments', t => {
+  const { options, backups, home } = fixture(t);
+  const settings = path.join(home, '.gemini/config/config.json');
+  const original = json(settings);
+  const plan = planInstall(null, { ...options, update: true });
+  assert.equal(plan.hook.name, 'project-desktop-bridge-stop');
+  assert.match(plan.hook.config.Stop[0].command, /@desktop-v2/);
+  applyInstall(plan.updates, backups);
+  const config = json(settings);
+  assert.deepEqual(config.sidecars['project-bridge-collaboration'], original.sidecars['project-bridge-collaboration']);
+  assert.equal(config.sidecars[mcpName].enabled, true);
+  assert.equal(config.sidecars[mcpName].projectId, undefined);
+  config.sidecars[mcpName].projectId = 'generated';
+  writeJson(settings, config);
+  assert.deepEqual(planInstall(null, options).updates, []);
+});
+
 test('matching TOML fields accept quoted sections, comments, multiline args and custom timeouts', t => {
   const { options, codex } = fixture(t);
   const source = [
@@ -186,7 +203,9 @@ test('install syncs dedicated Antigravity and Codex skills and guards customized
   assert.match(agBody, /低=`low`、中=`medium`、高=`high`、极高=`xhigh`、`ultra`=`ultra`/);
   assert.match(agBody, /必须调用 `ask_question` 并等待/);
   assert.match(agBody, /PROJECT_MATCH_NOT_FOUND.*重试.*禁止.*`worker-relay`/);
-  assert.match(read(codexSkill), /WORKER_UNAVAILABLE.*node src\/main\.mjs pair.*node src\/install\.mjs.*--apply/);
+  assert.match(agBody, /gpt-6\.3-astra/);
+  assert.match(read(codexSkill), /WORKER_UNAVAILABLE.*node src\/install\.mjs --global --apply/);
+  assert.match(read(codexSkill), /gemini-4-hydrogen.*observedModel/);
   assert.deepEqual(planInstall(link, options).updates, []);
 
   writeFileSync(agSkill, '# custom antigravity skill\n');

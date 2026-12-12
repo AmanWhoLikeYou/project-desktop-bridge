@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { digest, error, must, other, prepareState, stateDir, UUID } from './config.mjs';
+import { desktopWorker, digest, error, must, other, prepareState, stateDir, UUID } from './config.mjs';
 
 export const finalStates = new Set(['completed', 'failed', 'interrupted', 'unverified']);
 const databaseFile = path.join(stateDir, 'bridge.sqlite');
@@ -89,7 +89,9 @@ export function recordStopHook(linkId, event) {
       !Array.isArray(event.workspacePaths) || !existsSync(databaseFile)) return;
   const db = new DatabaseSync(databaseFile, { timeout: 50 });
   try {
-    const root = readLink(db, linkId)?.root.path;
+    const root = linkId === desktopWorker
+      ? db.prepare("SELECT json_extract(data, '$.route.root.path') AS path FROM jobs WHERE json_extract(data, '$.route.dynamic')=1 AND (json_extract(data, '$.targetChatId')=? OR json_extract(data, '$.origin.id')=?) ORDER BY rowid DESC LIMIT 1").get(event.conversationId, event.conversationId)?.path
+      : readLink(db, linkId)?.root.path;
     if (!root || !event.workspacePaths.some(value => {
       if (typeof value !== 'string' || !path.isAbsolute(value)) return false;
       const normalized = path.resolve(value);
@@ -114,6 +116,7 @@ export function openStore(filename) {
       state TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(link, origin, request)
     );
     CREATE INDEX IF NOT EXISTS job_queue ON jobs(link, state);
+    CREATE INDEX IF NOT EXISTS job_origin_request ON jobs(origin, request);
     CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, observed INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS hook_events (
       link TEXT NOT NULL, conversation TEXT NOT NULL, fully_idle INTEGER NOT NULL, reason TEXT NOT NULL,
@@ -135,6 +138,7 @@ export function openStore(filename) {
         WHERE json_extract(contender.data, '$.contendedTargetKey') = $key AND contender.id <> $id)))
     RETURNING *`);
   const byRequest = db.prepare('SELECT * FROM jobs WHERE link = ? AND origin = ? AND request = ?');
+  const previousRequests = db.prepare('SELECT link FROM jobs WHERE origin = ? AND request = ? LIMIT 2');
   const requestOrigin = input => `${input.origin.provider}:${input.origin.id}`;
   const existingRequest = (input, legacyOptions) => {
     const saved = readJob(byRequest.get(input.linkId, requestOrigin(input), input.requestId));
@@ -146,10 +150,13 @@ export function openStore(filename) {
     return saved;
   };
   const terminal = [...finalStates];
-  const pendingJobs = db.prepare(`SELECT * FROM jobs WHERE link = ? AND (
+  const pending = `(
     state IN ('queued','dispatching','delivery_unknown','accepted','running','needs_input') OR
     (state IN (${terminal.map(() => '?').join(',')}) AND json_extract(data,'$.returnState') IN ('pending','sending','unknown'))
-  ) ORDER BY rowid`);
+  )`;
+  const pendingJobs = db.prepare(`SELECT * FROM jobs WHERE link = ? AND ${pending} ORDER BY rowid`);
+  const routes = db.prepare(`SELECT link, json_extract(data,'$.route') AS route FROM jobs
+    WHERE link GLOB 'auto-*' AND ${pending} AND json_extract(data,'$.route.dynamic')=1 GROUP BY link`);
   const idleHook = db.prepare('SELECT 1 FROM hook_events WHERE link = ? AND fully_idle = 1 LIMIT 1');
   const anyHook = db.prepare('SELECT 1 FROM hook_events WHERE link = ? LIMIT 1');
   const takeHooks = db.prepare('DELETE FROM hook_events WHERE link = ? RETURNING conversation, fully_idle, reason, observed');
@@ -173,6 +180,16 @@ export function openStore(filename) {
       return existingRequest(input);
     },
     read,
+    previousLinks(origin, requestId) {
+      return previousRequests.all(requestOrigin({ origin }), requestId).map(row => row.link);
+    },
+    pendingRoutes() {
+      return routes.all(...terminal).map(({ link, route }) => {
+        const snapshot = JSON.parse(route);
+        must(snapshot.id === link, 'PROJECT_SCOPE_CHANGED', 'Invalid job route');
+        return snapshot;
+      });
+    },
     pending(linkId) {
       return pendingJobs.all(linkId, ...terminal).map(readJob);
     },

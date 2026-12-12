@@ -108,7 +108,7 @@ test('the job receipt is idempotent and bound to origin and account', () => {
   store.close();
 });
 
-test('authenticated repeats bypass availability checks and Codex settings are rejected for Antigravity', async t => {
+test('authenticated repeats bypass availability checks and reject incompatible model settings', async t => {
   const store = openStore(':memory:');
   t.after(() => store.close());
   const input = request('antigravity', { chatId: randomUUID() }, 'inline');
@@ -129,7 +129,7 @@ test('authenticated repeats bypass availability checks and Codex settings are re
   await assert.rejects(submitJob(store, desktop, link, origin, account, { ...input, model: 'other-model' }), { code: 'REQUEST_CONFLICT' });
   await assert.rejects(submitJob(store, desktop, link, { ...origin, resultTurn: true }, account, input), { code: 'RESULT_LOOP' });
   const reverse = { ...origin, provider: 'codex' };
-  await assert.rejects(submitJob(store, desktop, link, reverse, account, { ...input, model: 'a-model' }), { code: 'UNSUPPORTED_OPTION' });
+  await assert.rejects(submitJob(store, desktop, link, reverse, account, { ...input, model: 'gpt-6.3-astra' }), { code: 'INVALID_MODEL' });
   await assert.rejects(submitJob(store, desktop, link, reverse, account, { ...input, effort: 'none' }), { code: 'UNSUPPORTED_OPTION' });
   assert.equal(reads, 1);
   const configured = { ...input, requestId: randomUUID(), model: 'a-model', effort: 'xhigh' };

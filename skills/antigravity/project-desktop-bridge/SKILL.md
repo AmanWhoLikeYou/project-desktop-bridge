@@ -12,7 +12,7 @@ description: >-
 `project-desktop-bridge` 按共享源码目录匹配 Antigravity 项目与 Codex Desktop 项目，让双方在各自原生聊天中协作。
 
 - **对称 MCP 工具（5 个）**：`bridge_list_chats`、`bridge_read_chat`、`bridge_submit`、`bridge_get_job`、`bridge_wait_job`。
-- **作业队列**保存在本地 SQLite 中。自动匹配到未登记项目时，Antigravity → Codex 的 `inline` 派工由 MCP 推进。已登记配对、反向派工和 `notify` 使用项目 Sidecar。
+- **全局 Sidecar** 每个环境安装一次，执行本机动态任务和后台回传。Antigravity → Codex 的 `inline` 请求也可由 MCP 直接推进。SQLite 只为任务保存本次匹配的目录和项目标识。
 - **Stop Hook**：监听配对工作区空闲事件，提前唤醒 Sidecar 对账。
 - **双环境隔离**：Windows 本地项目与 Ubuntu WSL 远程项目各自独立注册、独立存储状态，互不混用。
 
@@ -20,11 +20,11 @@ description: >-
 
 ### 1. 匹配项目与目标聊天
 
-1. 默认省略 `linkId`，直接调用 MCP 工具按当前聊天的共享源码目录匹配。仅在用户指定已登记配对时传入 `linkId`，禁止猜测或提前询问配对名。
+1. 默认省略 `linkId`，每次按发起聊天的真实目录和宿主机匹配双方已保存的项目，不需要手动配对。仅在用户指定旧配对时使用 `linkId`。
 2. 用户未明确要求续派时，直接用 `target: { title }` 新建 Codex 聊天。要求续派时用已知 `chatId`，或调用 `bridge_list_chats` 找到目标，需要时用 `bridge_read_chat` 读取上下文。若续派有多个候选，调用 `ask_question` 让用户选择后继续。
 3. 需要用户确认时，必须调用 `ask_question` 并等待选项或回复，再继续当前任务。禁止用纯文本提问后结束回合。
    - `PROJECT_MATCH_NOT_FOUND` 时，弹窗说明 Codex Desktop 尚未添加工具返回的源码目录，请用户添加后点「重试」，随后再次调用工具。始终使用 Codex Desktop，禁止推荐或切换到后台 `worker-relay` CLI。
-   - `PROJECT_MATCH_AMBIGUOUS` 时，在弹窗列出 `candidates` 中的目录和项目名称，让用户点选，再带绝对路径 `root` 重试。后续查询作业也传入同一 `root`。同一路径存在多个登记配对时，可在用户点选后使用候选中的 `linkId`。同一路径存在多个未登记项目时，请用户在 Codex Desktop 中处理重复项目后重试。
+   - `PROJECT_MATCH_AMBIGUOUS` 时，在弹窗列出 `candidates` 中的目录和项目名称，让用户点选，再带绝对路径 `root` 重试。后续查询作业也传入同一 `root`。同一路径对应多个项目时，请用户在桌面端消除重复项目后重试。
 
 ### 2. 发起派工（`bridge_submit`）
 - **生成全新 UUID** 作为 `requestId`；每个独立任务都必须使用新的 `requestId`。
@@ -34,6 +34,7 @@ description: >-
 - **目标二选一**：
   - 续派已有聊天：`target: { chatId }`
   - 新建 Codex 聊天：`target: { title }`（1~100 字符，简明描述任务主题）
+- `6.3`、`6.3 Astra` 对应 `gpt-6.3-astra`。当前中继不支持 persistent，不要擅自替换档位。
 - `6.2 sol`、`6.2sol` 和 `GPT-6.2-Sol` 对应精确模型 ID `gpt-6.2-sol`，也是 MCP 的默认模型，使用默认配置时可省略 `model`。其他用户显式指定的模型名原样传给 Codex 校验。用户未指定 `effort` 时省略该字段，默认使用 `xhigh`（极高）。推理档位固定映射为低=`low`、中=`medium`、高=`high`、极高=`xhigh`、`ultra`=`ultra`。
 - Codex 明确拒绝模型或档位时，调用 `ask_question` 确认替代选项后继续。作业已入队且明确以 `failed` 结束时，修改选项后用新的 `requestId` 派工。`delivery_unknown` 继续对账并保留原 `requestId`。
 
@@ -74,9 +75,9 @@ description: >-
 | `delivery_unknown` | 桥保留目标占用，继续调用 `bridge_get_job` 或 `bridge_wait_job` 凭创建回执或任务标记对账。**不要换新 `requestId` 重发** |
 | `completed` / `failed` / `interrupted` | 终态，可读取 `result` 或 `diagnostic` 并决定是否发起下一轮协作 |
 | `unverified` | 超过对账窗口（空闲宽限 15 秒 / 未绑定上限 2 分钟）仍缺少终态证据；用 `bridge_read_chat` 人工核对目标聊天 |
-| `WORKER_UNAVAILABLE` | 配对项目的 Antigravity Sidecar 未启动或心跳过期，确认对应项目在 Antigravity 中已打开且 Sidecar 已启用 |
+| `WORKER_UNAVAILABLE` | 检查全局 Sidecar 和 `node src/main.mjs status`，无需逐项目执行 pair |
 | `PROJECT_MATCH_NOT_FOUND` | 使用 `ask_question` 等用户在 Codex Desktop 添加源码目录后重试 |
-| `PROJECT_MATCH_AMBIGUOUS` | 使用 `ask_question` 让用户点选候选目录，带 `root` 重试 |
+| `PROJECT_MATCH_AMBIGUOUS` | 由用户选定共享目录 `root`，同目录多项目须消除歧义 |
 | `INVALID_MODEL` / `INVALID_EFFORT` | 使用 `ask_question` 让用户确认模型或推理档位后继续 |
 | `TARGET_BUSY` | 目标聊天正在忙或被在途作业占用，稍后重试或新开独立聊天 |
 | `RESULT_LOOP` | 当前处于 `notify` 回执回合，禁止再调 `bridge_submit` |

@@ -11,6 +11,9 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const other = provider => provider === 'codex' ? 'antigravity' : 'codex';
 export const codexChatLimit = 50;
+// These names cannot collide with the identifiers accepted by the legacy pair command.
+export const desktopWorker = '@desktop-v2';
+export const desktopSidecar = 'project-desktop-bridge';
 export const codexEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 export const defaultCodexModel = process.env.PROJECT_BRIDGE_DEFAULT_CODEX_MODEL?.trim() || 'gpt-6.2-sol';
 export const defaultCodexEffort = process.env.PROJECT_BRIDGE_DEFAULT_CODEX_EFFORT?.trim() || 'xhigh';

@@ -9,13 +9,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { defaultCodexEffort, defaultCodexModel, digest, directory, error } from '../src/config.mjs';
+import { defaultCodexEffort, defaultCodexModel, desktopWorker, digest, directory, error } from '../src/config.mjs';
 import { createDesktop } from '../src/desktop.mjs';
 import { registerBridgeTools } from '../src/main.mjs';
 import { openStore } from '../src/store.mjs';
 import { returnMarker } from '../src/transcript.mjs';
 import { upstream } from '../src/upstream.mjs';
-import { submitJob, workOnce } from '../src/worker.mjs';
+import { submitJob, workDesktop, workOnce } from '../src/worker.mjs';
+import { conversationRequest, followUpArgs, targetOptions } from '../src/options.mjs';
 
 const account = 'test-account';
 const { z } = await import('zod').catch(() => upstream().mcp());
@@ -123,22 +124,158 @@ async function fixture(t) {
 
 const task = () => ({ target: { title: 'Bridge test' }, prompt: 'Return the receipt', requestId: randomUUID() });
 
-test('Antigravity matches physical directories, prefers same-host registered links, and returns scoped candidates', async t => {
+test('global worker recovers an inline Antigravity job after restart without registration or duplicate sends', async t => {
+  const f = await fixture(t);
+  let store = f.open();
+  const submit = mcpTools('codex', store, f.desktop, { codex: true }).call;
+  store.heartbeat(desktopWorker);
+  const input = { ...task(), model: 'gemini-4-hydrogen', effort: 'high' };
+  const queued = await submit('submit', input);
+  assert.equal(queued.state, 'queued');
+  const job = store.read(queued.jobId);
+  assert.equal(job.model, 'gemini-4-hydrogen-high');
+  assert.deepEqual(store.links(), []);
+  assert.deepEqual(store.pendingRoutes(), [job.route]);
+  assert.equal((await submit('submit', input)).jobId, job.id);
+  assert.equal((await submit('submit', { ...input, effort: 'low' })).code, 'REQUEST_CONFLICT');
+  f.close(store);
+  store = f.open();
+  let sent = 0;
+  const worker = { ...f.desktop, async send(link, provider, target, prompt, fingerprint, id, options) {
+    assert.deepEqual(link, job.route);
+    assert.equal(provider, 'antigravity');
+    assert.equal(options.model, job.model);
+    assert.ok(prompt.startsWith('[Project Bridge task ' + id + ']'));
+    sent++;
+    return { chatId: f.ag.chatId };
+  }, async observe() { return { outcome: { state: 'completed', result: 'AG verified', observedModel: 'actual-id' } }; } };
+  await workOnce(store, worker, job.route);
+  assert.equal(sent, 0);
+  await Promise.all([workDesktop(store, worker), workDesktop(store, worker)]);
+  await workDesktop(store, worker);
+  assert.equal(sent, 1);
+  assert.deepEqual(store.pendingRoutes(), []);
+  const { call } = mcpTools('codex', store, f.desktop, { codex: true });
+  const result = await call('wait_job', { jobId: job.id, timeoutMs: 50 });
+  assert.equal(result.result, 'AG verified');
+  assert.equal(result.requestedModel, job.model);
+  assert.equal(result.observedModel, 'actual-id');
+  assert.equal(result.targetChatId, f.ag.chatId);
+});
+
+test('both directions use the global queue first and inline Codex work can recover after a lost heartbeat', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  store.heartbeat(desktopWorker);
+  const { call } = mcpTools('antigravity', store, f.desktop, f.agMeta);
+  const first = await call('submit', { ...task(), model: 'gpt-6.3-astra', effort: 'medium' });
+  assert.equal(first.state, 'queued');
+  assert.equal(f.relay.writes.length, 0);
+  await workDesktop(store, f.desktop);
+  assert.equal(store.read(first.jobId).state, 'accepted');
+  assert.equal(f.relay.writes[0].model, 'gpt-6.3-astra');
+  const second = await call('submit', task());
+  assert.equal(second.state, 'queued');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 121000);
+  assert.equal((await call('get_job', { jobId: second.jobId })).state, 'accepted');
+  assert.equal(f.relay.writes.length, 2);
+  store.heartbeat(desktopWorker);
+  await workDesktop(store, f.desktop);
+  assert.equal(f.relay.writes.length, 2);
+});
+
+test('global worker refuses a shifted project and host before dispatch', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  store.heartbeat(desktopWorker);
+  const { jobId } = await mcpTools('codex', store, f.desktop, { codex: true }).call('submit', task());
+  const { route } = store.read(jobId);
+  await assert.rejects(f.desktop.validateLink({ ...route, id: 'auto-invalid' }), { code: 'PROJECT_SCOPE_CHANGED' });
+  await assert.rejects(f.desktop.validateLink({ ...route, codex: { ...route.codex, hostId: 'remote-wsl:Ubuntu' } }), { code: 'HOST_MISMATCH' });
+  f.saveAgProject(f.ag.projectId, [f.outside]);
+  let sends = 0;
+  await workDesktop(store, { ...f.desktop, send: async () => { sends++; } });
+  assert.equal(sends, 0);
+  assert.equal(store.read(jobId).state, 'failed');
+  assert.equal(store.read(jobId).diagnostic.code, 'PROJECT_SCOPE_CHANGED');
+  assert.equal(store.pendingRoutes().length, 0);
+});
+
+test('reloading from an older MCP cannot duplicate an already queued named request', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  store.addLink(f.registered);
+  store.heartbeat(f.registered.id);
+  const { call } = mcpTools('codex', store, f.desktop, { codex: true });
+  const input = task();
+  const named = await call('submit', { ...input, linkId: 'paired' });
+  assert.equal(named.state, 'queued');
+  assert.equal((await call('submit', input)).jobId, named.jobId);
+  assert.equal((await call('get_job', { jobId: named.jobId })).jobId, named.jobId);
+  assert.equal((await call('submit', { ...input, prompt: 'changed' })).code, 'REQUEST_CONFLICT');
+  assert.equal(store.pendingRoutes().length, 0);
+});
+
+test('global notify returns once to the originating native chat in both directions', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  store.heartbeat(desktopWorker);
+  const writes = [];
+  const jobs = [];
+  for (const [provider, meta] of [['codex', {codex:true}], ['antigravity', f.agMeta]]) {
+    const response = await mcpTools(provider, store, f.desktop, meta).call('submit', { ...task(), returnMode: 'notify' });
+    assert.equal(response.state, 'queued');
+    jobs.push(store.read(response.jobId));
+  }
+  assert.equal(store.pendingRoutes().length, 1);
+  const worker = { ...f.desktop, async send(link, provider, target, prompt) {
+    writes.push({ provider, target, prompt });
+    return { chatId: target.chatId ?? randomUUID() };
+  }, async observe() { return { outcome: { state: 'completed', result: 'ok' } }; } };
+  for (let round=0; round<5; round++) await workDesktop(store, worker);
+  assert.equal(writes.length, 4);
+  for (const job of jobs) {
+    assert.equal(store.read(job.id).returnState, 'delivered');
+    const receipt = writes.find(w => w.prompt.startsWith(returnMarker(job.id)));
+    assert.equal(receipt.provider, job.origin.provider);
+    assert.equal(receipt.target.chatId, job.origin.id);
+  }
+  assert.deepEqual(store.pendingRoutes(), []);
+});
+
+test('native agent model variants, titles and follow-up attribution do not silently discard effort', () => {
+  const ag = (model, effort) => targetOptions('antigravity', { model, effort }).model;
+  assert.equal(ag('gemini-4-neon','xhigh'), 'gemini-4-neon-xhigh');
+  assert.equal(ag('gemini-4-neon-high','high'), 'gemini-4-neon-high');
+  for (const args of [['pro','high'], ['gemini-3.8-flash','high'], ['gemini-4-neon-low','high'], [undefined,'high']]) {
+    assert.throws(() => ag(...args), { code: 'UNSUPPORTED_OPTION' });
+  }
+  assert.throws(() => ag('--profile=x'), { code: 'INVALID_MODEL' });
+  assert.deepEqual(followUpArgs('chat', 'body'), ['send-message', 'chat', 'body']);
+  assert.deepEqual(followUpArgs('chat', 'body', 'pro'), ['send-message', '--as-user', '--model=pro', 'chat', 'body']);
+  assert.deepEqual(conversationRequest({ antigravity: { projectId: 'ag' } }, { title: '中文' }, 'body', 'flash'),
+    { projectId: 'ag', title: '中文', model: 'flash', prompt: [{ text: 'body' }] });
+});
+
+test('Antigravity matches live physical directories independently of same-host and foreign registrations', async t => {
   const f = await fixture(t);
   const store = f.open();
   const { call } = mcpTools('antigravity', store, f.desktop, f.agMeta);
-  const resolve = (links = [], root) => f.desktop.resolveSource('antigravity', f.agMeta, links, account, root);
-  assert.deepEqual((await resolve([f.registered])).link, f.registered);
-  assert.deepEqual(f.relay.operations, []);
+  const resolve = root => f.desktop.resolveSource('antigravity', f.agMeta, account, root);
+  store.addLink(f.registered);
+  assert.equal((await resolve()).link.dynamic, true);
+  assert.deepEqual(f.relay.operations, ['list_projects']);
   const foreign = { ...f.registered, codex: { ...f.registered.codex, hostId: 'remote-wsl:Other' } };
   const alias = path.join(f.home, 'primary-alias');
   symlinkSync(f.primary, alias, process.platform === 'win32' ? 'junction' : 'dir');
   f.relay.projects = [{ ...f.codex, path: alias }, { ...f.alternate, projectKind: 'remote' }, { ...f.alternate, hostId: foreign.codex.hostId }];
-  const automatic = (await resolve([foreign])).link;
+  store.addLink({ ...foreign, id: 'foreign' });
+  const automatic = (await resolve()).link;
   assert.match(automatic.id, /^auto-[a-f0-9]{16}$/);
   assert.equal(automatic.dynamic, true);
   assert.deepEqual(automatic.root, f.root);
-  assert.deepEqual((await resolve([], alias)).link, automatic);
+  assert.deepEqual((await resolve(alias)).link, automatic);
   assert.deepEqual((await call('list_chats', {})).chats.map(chat => chat.projectId), [f.codex.projectId]);
 
   f.relay.projects = [];
@@ -149,20 +286,19 @@ test('Antigravity matches physical directories, prefers same-host registered lin
   assert.equal(ambiguous.code, 'PROJECT_MATCH_AMBIGUOUS');
   assert.deepEqual(ambiguous.candidates, f.relay.projects.map(row => ({ root: directory(row.path).path, codexProjectId: row.projectId,
     codexLabel: row.label, antigravityProjectId: f.ag.projectId })));
-  const alternateLink = (await resolve([], f.secondary)).link;
+  const alternateLink = (await resolve(f.secondary)).link;
   assert.equal(alternateLink.codex.projectId, f.alternate.projectId);
   assert.equal((await call('list_chats', { root: f.outside })).code, 'CHAT_OUT_OF_SCOPE');
-  await assert.rejects(f.desktop.resolveSource('antigravity', { ...f.agMeta, 'antigravity.google/workspace_paths': [f.outside] }, [], account),
+  await assert.rejects(f.desktop.resolveSource('antigravity', { ...f.agMeta, 'antigravity.google/workspace_paths': [f.outside] }, account),
     { code: 'SENDER_UNVERIFIED' });
 
-  store.addLink(f.registered);
   store.addLink({ ...alternateLink, id: 'alternate', dynamic: undefined });
-  assert.deepEqual((await call('list_chats', {})).candidates.map(candidate => candidate.linkId).sort(), ['alternate', 'paired']);
+  assert.deepEqual(await call('list_chats', {}), ambiguous);
   assert.deepEqual((await call('list_chats', { linkId: f.registered.id, root: f.outside })).chats.map(chat => chat.projectId), [f.codex.projectId]);
   assert.equal((await call('list_chats', { linkId: 'unknown' })).code, 'LINK_NOT_FOUND');
-  assert.equal((await call('submit', { ...task(), root: f.primary })).code, 'WORKER_UNAVAILABLE');
+  assert.equal((await call('submit', { ...task(), linkId: 'paired' })).code, 'WORKER_UNAVAILABLE');
   store.heartbeat(f.registered.id);
-  const queued = await call('submit', { ...task(), root: f.primary });
+  const queued = await call('submit', { ...task(), linkId: 'paired' });
   assert.equal(queued.state, 'queued');
   assert.equal(store.read(queued.jobId).linkId, f.registered.id);
   assert.equal(store.read(queued.jobId).model, defaultCodexModel);
@@ -180,15 +316,15 @@ test('Antigravity automatic matching only uses active folders from the sender me
 
   const secondary = await f.desktop.matchPair(directory(f.secondary), account, { id: 'secondary' });
   store.addLink(secondary);
-  assert.equal((await f.desktop.resolveSource('antigravity', meta, store.links(), account)).link.dynamic, true);
+  assert.equal((await f.desktop.resolveSource('antigravity', meta, account)).link.dynamic, true);
   assert.equal((await call('list_chats', { root: f.secondary })).code, 'CHAT_OUT_OF_SCOPE');
 
   store.addLink(f.registered);
-  assert.deepEqual((await f.desktop.resolveSource('antigravity', meta, store.links(), account)).link, f.registered);
+  assert.equal((await f.desktop.resolveSource('antigravity', meta, account)).link.dynamic, true);
   const empty = mcpTools('antigravity', store, f.desktop, { ...f.agMeta, [workspacePaths]: [] });
   assert.equal((await empty.call('list_chats', {})).code, 'SENDER_UNVERIFIED');
   f.relay.projects = [f.alternate];
-  await assert.rejects(f.desktop.resolveSource('antigravity', meta, [secondary], account), {
+  await assert.rejects(f.desktop.resolveSource('antigravity', meta, account), {
     code: 'PROJECT_MATCH_NOT_FOUND', roots: [f.root.path]
   });
 });
@@ -226,7 +362,7 @@ test('automatic pair and Codex discovery skip generated Sidecar projects while e
     projectResources: { resources: [{ gitFolder: resource(f.primary) }] } });
 
   assert.deepEqual(await f.desktop.matchPair(f.root, account, { id: f.registered.id }), f.registered);
-  const { link } = await f.desktop.resolveSource('codex', { codex: true }, [], account);
+  const { link } = await f.desktop.resolveSource('codex', { codex: true }, account);
   assert.equal(link.dynamic, true);
   assert.equal(link.antigravity.projectId, f.ag.projectId);
   const { call } = mcpTools('codex', f.open(), f.desktop, { codex: true });
@@ -238,19 +374,19 @@ test('automatic pair and Codex discovery skip generated Sidecar projects while e
   assert.equal(antigravity.generatedSidecar, true);
 });
 
-test('Codex automatically lists and reads Antigravity, reuses registered links and rejects ambiguous project files', async t => {
+test('Codex automatically lists and reads Antigravity, ignores stale links and rejects ambiguous project files', async t => {
   const f = await fixture(t);
   const store = f.open();
   const { call } = mcpTools('codex', store, f.desktop, { codex: true });
   const listed = await call('list_chats', {});
   assert.deepEqual(listed.chats.map(chat => chat.id), [f.ag.chatId]);
   assert.equal((await call('read_chat', { chatId: f.ag.chatId })).chat.id, f.ag.chatId);
-  const codexLink = (await f.desktop.resolveSource('codex', { codex: true }, [], account)).link;
-  assert.deepEqual(codexLink, (await f.desktop.resolveSource('antigravity', f.agMeta, [], account)).link);
+  const codexLink = (await f.desktop.resolveSource('codex', { codex: true }, account)).link;
+  assert.deepEqual(codexLink, (await f.desktop.resolveSource('antigravity', f.agMeta, account)).link);
   assert.equal((await call('list_chats', { root: f.secondary })).code, 'CHAT_OUT_OF_SCOPE');
 
-  assert.match((await call('submit', task())).message, /node src\/main\.mjs pair <link-id> <shared-folder>.*node src\/install\.mjs <link-id> --apply/);
-  assert.equal((await call('submit', { ...task(), model: defaultCodexModel })).code, 'UNSUPPORTED_OPTION');
+  assert.match((await call('submit', task())).message, /--global --apply/);
+  assert.equal((await call('submit', { ...task(), model: defaultCodexModel })).code, 'INVALID_MODEL');
   const duplicate = randomUUID();
   f.saveAgProject(duplicate, [f.secondary]);
   f.saveAgProject(f.ag.projectId, [f.outside]);
@@ -264,6 +400,9 @@ test('Codex automatically lists and reads Antigravity, reuses registered links a
 
   store.addLink(f.registered);
   store.heartbeat(f.registered.id);
+  assert.equal((await call('list_chats', {})).code, 'PROJECT_MATCH_AMBIGUOUS');
+  f.saveAgProject(duplicate, [f.secondary]);
+  store.heartbeat(desktopWorker);
   f.senderTurn.items = [{ type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread', output: {
     text: `<codex_delegation><source_thread_id>original</source_thread_id><input>${returnMarker(randomUUID())}\nreceipt</input></codex_delegation>`
   } }];
@@ -272,11 +411,12 @@ test('Codex automatically lists and reads Antigravity, reuses registered links a
   const queued = await call('submit', task());
   assert.equal(queued.state, 'queued');
   const saved = store.read(queued.jobId);
-  assert.equal(saved.linkId, f.registered.id);
+  assert.equal(saved.linkId, codexLink.id);
   assert.equal(Object.hasOwn(saved, 'model'), false);
   assert.equal(Object.hasOwn(saved, 'effort'), false);
-  store.addLink({ ...f.registered, id: 'duplicate' });
-  assert.equal((await call('list_chats', {})).code, 'PROJECT_MATCH_AMBIGUOUS');
+  store.addLink({ ...f.registered, id: 'stale', antigravity: { projectId: randomUUID() } });
+  assert.equal((await call('list_chats', {})).chats[0].id, f.ag.chatId);
+  assert.equal((await call('list_chats', { linkId: 'stale' })).code, 'ENOENT');
 });
 
 test('dynamic MCP submit, get and wait advance persisted jobs without a Sidecar', async t => {

@@ -114,15 +114,23 @@ export async function conversationApi(method, body) {
   const address = process.env.ANTIGRAVITY_LS_ADDRESS;
   const token = process.env.ANTIGRAVITY_CSRF_TOKEN;
   must(/^(?:127\.0\.0\.1|localhost|\[::1\]):[1-9]\d{0,4}$/.test(address ?? '') && token &&
-    ['GetConversation', 'CreateConversation'].includes(method), 'ANTIGRAVITY_SIDECAR_REQUIRED', 'The WSL sidecar needs its host-provided local Conversation API');
+    ['GetConversation', 'CreateConversation'].includes(method), 'ANTIGRAVITY_SIDECAR_REQUIRED', 'The Sidecar needs its host-provided local Conversation API');
   const mutation = method === 'CreateConversation';
   try {
     const response = await fetch(`http://${address}/product.v1.ConversationService/${method}`, { method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-antigravity-csrf-token': token },
       body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const fault = await response.json().catch(() => null);
+      const code = /^[a-z_]{2,40}$/.test(fault?.code) ? fault.code : 'unknown';
+      const detail = String(fault?.message ?? '').replace(/[\r\n\0]/g, ' ').replaceAll(token, '[redacted]').slice(0, 240);
+      const rejected = response.status === 400 && code === 'invalid_argument';
+      throw error('ANTIGRAVITY_CONVERSATION_API', `Antigravity ${method} HTTP ${response.status} (${code}) ${detail}`,
+        rejected || !mutation ? 'not_sent' : 'unknown');
+    }
     return await response.json();
   } catch (cause) {
+    if (cause.code === 'ANTIGRAVITY_CONVERSATION_API') throw cause;
     throw error('ANTIGRAVITY_CONVERSATION_API', `Antigravity ${method} did not confirm the request (${cause.message})`, mutation ? 'unknown' : 'not_sent');
   }
 }
