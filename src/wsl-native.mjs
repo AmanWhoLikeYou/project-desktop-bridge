@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { codexChatLimit, codexChatWindowReached, error, must, UUID } from './config.mjs';
 import { upstream } from './upstream.mjs';
+import { verifiedRejection } from './creation-failure.mjs';
 
 // WSL launches this helper via Windows interop. The existing companion keeps
 // its account binding and Codex Desktop keeps ownership of the remote turn.
@@ -67,7 +68,13 @@ try {
   } else if (operation === 'get_creation_receipt') {
     must(UUID.test(args.receiptId) && /^[a-f0-9]{64}$/.test(args.requestHash), 'INVALID_WSL_CREATION', 'An exact creation receipt and request hash are required');
     await checkProject();
-    result = await invoke(operation, args);
+    try { result = await invoke(operation, args); }
+    catch (exception) {
+      verifyAccount();
+      result = verifiedRejection(exception, native, await upstream().receipts(), accountContext.codex, args, input.projectId);
+      if (!result) throw exception;
+      verifyAccount();
+    }
     if (result?.status === 'completed') {
       must(result.result?.hostId === input.hostId, 'WSL_CREATION_SCOPE', 'The creation receipt is from a different Ubuntu host');
       await read(result.result.threadId);

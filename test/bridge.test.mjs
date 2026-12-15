@@ -66,7 +66,7 @@ async function codexDesktop(dispatch, verifyAccount = () => {}) {
       id: link.antigravity.projectId, projectResources: { resources: [{ folderUri: pathToFileURL(here.path).href }] }
     }) }
   };
-  return createDesktop({ modules, remoteDispatch: null });
+  return createDesktop({ modules, remoteDispatch: null, warmModels: null });
 }
 
 test('one exact shared directory is sufficient and the target project must match', () => {

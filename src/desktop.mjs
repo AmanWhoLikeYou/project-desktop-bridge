@@ -12,6 +12,8 @@ import { antigravityBaseline, antigravityLastInput, antigravityPage, codexResult
 import { upstream } from './upstream.mjs';
 import { antigravityLinuxParent, conversationApi, inferWslTransport } from './wsl.mjs';
 import { conversationRequest, followUpArgs } from './options.mjs';
+import { warmCatalog } from './model-cache.mjs';
+import { verifiedRejection } from './creation-failure.mjs';
 
 const execute = promisify(execFile);
 const skippedSources = new Set(['CLI', 'VSCODE', 'VISUAL_STUDIO', 'SDK', 'PYTHON_SDK'].map(name => `CORTEX_TRAJECTORY_SOURCE_${name}`));
@@ -153,7 +155,8 @@ ${includePaths
 }
 
 export async function createDesktop({ home = homedir(), modules, sidecarGuard, remoteDispatch = inferWslTransport(),
-  run = execute, transcriptBytes, globalWorker = false, conversation = conversationApi } = {}) {
+  run = execute, transcriptBytes, globalWorker = false, conversation = conversationApi,
+  warmModels = warmCatalog } = {}) {
   const { native, creationReceipts, accounts, codexSender, agConfig, processEvidence } = modules ?? await upstream().desktop();
   const relay = new native.NativeDesktopRelay({ socketPath: native.desktopTaskSocketPath(), accountSocketPath: native.accountRelaySocketPath() });
   const agHome = path.join(home, '.gemini');
@@ -456,7 +459,15 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
       return creationReceipts.creationRequestHash(codexCreationArgs(link, target, prompt, options));
     },
     async creationReceipt(link, receiptId, requestHash, fingerprint) {
-      const receipt = await dispatch('get_creation_receipt', { receiptId, requestHash }, fingerprint, { link });
+      const args = { receiptId, requestHash };
+      let receipt;
+      try { receipt = await dispatch('get_creation_receipt', args, fingerprint, { link }); }
+      catch (exception) {
+        if (remoteDispatch) throw exception;
+        receipt = verifiedRejection(exception, native, creationReceipts, fingerprint, args, link.codex.projectId);
+        if (!receipt) throw exception;
+        accounts.assertAccountIdentity({ codex: fingerprint });
+      }
       if (receipt?.status !== 'completed') return receipt;
       const binding = codexCreationReceipt(link, receipt.result);
       // The Windows gateway has already scoped the returned chat for WSL callers.
@@ -483,6 +494,7 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
           }
           return codexReceipt(target.chatId, result);
         }
+        if (options.model && warmModels) await warmModels();
         const result = await dispatch('create_thread', codexCreationArgs(link, target, prompt, options),
           fingerprint, { link, check, receiptId, timeoutMs: 45000 });
         return codexCreationReceipt(link, result);

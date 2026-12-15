@@ -110,7 +110,9 @@ async function fixture(t) {
       ? { status: 'verified', threadId: native.id, turnId: senderTurn.id, cwd: primary }
       : { status: 'unavailable' } }
   };
-  const desktop = await createDesktop({ home, modules, remoteDispatch: null, run: async () => ({ stdout: JSON.stringify({ live, images }) }) });
+  relay.warmups = 0;
+  const desktop = await createDesktop({ home, modules, remoteDispatch: null, warmModels: async () => { relay.warmups++; },
+    run: async () => ({ stdout: JSON.stringify({ live, images }) }) });
   const storeFile = path.join(home, 'bridge.sqlite');
   const open = () => {
     const store = openStore(storeFile);
@@ -124,6 +126,67 @@ async function fixture(t) {
 }
 
 const task = () => ({ target: { title: 'Bridge test' }, prompt: 'Return the receipt', requestId: randomUUID() });
+
+const validationError = () => error('NATIVE_DISPATCH_FAILED',
+  'create_thread could not validate reasoning effort "high" for model "gpt-6.3-astra". Use a model and reasoning combination listed in the tool description, or omit thinking.', 'unknown');
+
+test('a lost creation reply stays unknown until a matching pre-creation rejection is verified', async t => {
+  const f = await fixture(t);
+  const store = f.open();
+  store.heartbeat(desktopWorker);
+  const { jobId } = await mcpTools('antigravity', store, f.desktop, f.agMeta)
+    .call('submit', { ...task(), model: 'gpt-6.3-astra', effort: 'high' });
+  f.relay.create = () => { throw new Error('connection lost'); };
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await workDesktop(store, f.desktop);
+  for (const receipt of [{ status: 'missing' }, { status: 'failed', error: new Error('unknown') },
+    { status: 'failed', error: validationError() }]) {
+    assert.equal(store.read(jobId).state, 'delivery_unknown');
+    now += 16000;
+    await workDesktop(store, { ...f.desktop, creationReceipt: async () => receipt });
+  }
+  assert.equal(store.read(jobId).state, 'queued');
+  assert.equal(f.relay.writes.length, 1);
+});
+
+for (const outcome of ['success', 'rejected', 'lost']) {
+  test('Codex validation retry after restart preserves request and limits reservations: ' + outcome, async t => {
+    const f = await fixture(t);
+    let store = f.open();
+    store.heartbeat(desktopWorker);
+    const input = { ...task(), model: 'gpt-6.3-astra', effort: 'high' };
+    const { jobId } = await mcpTools('antigravity', store, f.desktop, f.agMeta).call('submit', input);
+    f.relay.create = () => {
+      if (f.relay.writes.length === 1 || outcome === 'rejected') throw validationError();
+      if (outcome === 'lost') throw new Error('response lost');
+    };
+    await workDesktop(store, f.desktop);
+    const retry = store.read(jobId);
+    assert.equal(retry.state, 'queued');
+    assert.ok(retry.creationReceiptId && retry.creationReceiptId !== jobId);
+    f.close(store);
+    store = f.open();
+    let now = retry.retryAt + 1;
+    t.mock.method(Date, 'now', () => now);
+    const ids = [];
+    const worker = { ...f.desktop, send(...args) { ids.push(args[5]); return f.desktop.send(...args); } };
+    await Promise.all([workDesktop(store, worker), workDesktop(store, worker)]);
+    assert.deepEqual(ids, [retry.creationReceiptId]);
+    assert.equal(f.relay.warmups, 2);
+    assert.equal(f.relay.writes.length, 2);
+    assert.deepEqual(f.relay.writes[1], f.relay.writes[0]);
+    assert.equal(f.relay.writes[1].thinking, 'high');
+    assert.equal(store.read(jobId).state, { success: 'accepted', rejected: 'failed', lost: 'delivery_unknown' }[outcome]);
+    if (outcome === 'lost') {
+      now += 5000;
+      const recovered = [];
+      await workDesktop(store, { ...worker, creationReceipt: async (_, id) => { recovered.push(id); return { status: 'pending' }; } });
+      assert.deepEqual(recovered, ids);
+      assert.equal(f.relay.writes.length, 2);
+    }
+  });
+}
 
 test('only recoverable Codex reads wait through the 2.7.11 relay reconnect window', async t => {
   const { desktop, registered, relay } = await fixture(t);

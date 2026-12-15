@@ -1,4 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
+import { validationRejected } from './creation-failure.mjs';
 import { desktopWorker, must, other } from './config.mjs';
 import { targetOptions } from './options.mjs';
 import { finalStates } from './store.mjs';
@@ -152,15 +154,31 @@ function recordObservation(store, job, { chatId, outcome, active, idle, transcri
   }
 }
 
+function handleRejection(store, job, fault) {
+  // Persist the second reservation before sending. Keep the public job, marker
+  // and request UUID unchanged. Never replay legacy jobs during reconciliation.
+  const retry = job.creationAttempt === 1;
+  store.update(job, retry ? 'queued' : 'failed', {
+    ...(retry ? { creationAttempt: 2, creationReceiptId: randomUUID() } : {}),
+    diagnostic: { code: 'CODEX_MODEL_VALIDATION_FAILED', reason: fault.message },
+    retryAt: retry ? afterRetry() : null, reconcileDeadline: null, leaseUntil: null,
+    returnState: !retry && job.returnMode === 'notify' ? 'pending' : job.returnState
+  });
+}
+
 async function recoverCreation(store, desktop, link, job) {
   let details;
   try {
-    const receipt = await desktop.creationReceipt(link, job.id, job.creationRequestHash, job.account);
+    const receipt = await desktop.creationReceipt(link, job.creationReceiptId ?? job.id, job.creationRequestHash, job.account);
     if (receipt?.status === 'completed') {
       return store.update(job, 'accepted', { targetChatId: receipt.chatId, nativeTurnId: receipt.nativeTurnId,
         reconcileDeadline: null, recovered: true, diagnostic: null });
     }
     if (receipt?.status === 'failed') {
+      if (validationRejected(receipt.error, job.model, job.effort)) {
+        handleRejection(store, job, receipt.error);
+        return;
+      }
       details = { code: 'CREATION_RECEIPT_FAILED', reason: String(receipt.error?.message ?? 'Native creation failed to confirm delivery').slice(0, 600) };
     }
   } catch (exception) { details = diagnosis(exception); }
@@ -176,16 +194,21 @@ async function dispatchJob(store, desktop, link, job, provider) {
   const creationRequestHash = provider === 'codex' && !job.target.chatId
     ? desktop.creationRequestHash(link, job.target, prompt, options) : undefined;
   const now = Date.now();
-  const claimed = store.update(job, 'dispatching', { dispatchStartedAt: now, leaseUntil: now + 75000, transcript, creationRequestHash });
+  const claimed = store.update(job, 'dispatching', { dispatchStartedAt: now, leaseUntil: now + 90000, transcript, creationRequestHash,
+    ...(creationRequestHash ? { creationAttempt: job.creationAttempt ?? 1 } : {}) });
   if (!claimed) {
     store.update(job, job.state, { retryAt: afterRetry() });
     return;
   }
   try {
-    const reply = await desktop.send(link, provider, job.target, prompt, job.account, job.id, options);
+    const reply = await desktop.send(link, provider, job.target, prompt, job.account, job.creationReceiptId ?? job.id, options);
     store.update(claimed, waiting.has(reply.status) ? 'needs_input' : 'accepted',
-      { targetChatId: reply.chatId, nativeTurnId: reply.nativeTurnId, retryAt: null });
+      { targetChatId: reply.chatId, nativeTurnId: reply.nativeTurnId, retryAt: null, diagnostic: null });
   } catch (exception) {
+    if (creationRequestHash && validationRejected(exception, job.model, job.effort)) {
+      handleRejection(store, claimed, exception);
+      return;
+    }
     if (!preDispatch(exception)) {
       store.update(claimed, 'delivery_unknown',
         { diagnostic: diagnosis(exception), retryAt: afterRetry(), reconcileDeadline: Date.now() + reconciliationLimit });

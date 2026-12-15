@@ -101,7 +101,7 @@ export function planInstall(link, { home = homedir(), codexHome = path.join(home
   const linuxEnv = host ? { PROJECT_BRIDGE_WSL_DISTRO: host.slice('remote-wsl:'.length) } : {};
   // The desktop hosts cache MCP processes. A code change must invalidate their
   // launch configuration as well as the Sidecar's display revision.
-  const revision = digest(['config', 'desktop', 'main', 'options', 'store', 'transcript', 'upstream', 'worker', 'wsl', 'wsl-native']
+  const revision = digest(['config', 'creation-failure', 'desktop', 'main', 'model-cache', 'options', 'store', 'transcript', 'upstream', 'worker', 'wsl', 'wsl-native']
     .map(file => readNormalized(new URL('./' + file + '.mjs', import.meta.url)))
     .concat(readNormalized(new URL('../package-lock.json', import.meta.url)))).slice(0, 10);
   const mcpEnv = global ? { ...linuxEnv, PROJECT_BRIDGE_REVISION: revision } : linuxEnv;

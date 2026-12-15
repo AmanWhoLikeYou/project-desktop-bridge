@@ -94,6 +94,7 @@ export function upstream(root = defaultRoot()) {
     isolated ? pathToFileURL(fallback.resolve(specifier)).href : dependencyUrl(specifier, fallback), required);
   return {
     relay: () => select(['native', 'accounts']),
+    receipts: () => load('creationReceipts'),
     desktop: () => select(['native', 'creationReceipts', 'accounts', 'codexSender', 'agConfig', 'processEvidence']),
     sidecar: () => load('sidecar'),
     async mcp() {
