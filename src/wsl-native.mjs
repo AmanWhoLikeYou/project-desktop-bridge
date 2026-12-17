@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { codexChatLimit, codexChatWindowReached, error, must, UUID } from './config.mjs';
 import { upstream } from './upstream.mjs';
+import { withDesktopRecovery } from './relay-recovery.mjs';
 import { verifiedRejection } from './creation-failure.mjs';
 
 // WSL launches this helper via Windows interop. The existing companion keeps
@@ -20,7 +21,7 @@ try {
   const { native, accounts } = await upstream().relay();
   const accountContext = accounts.requireBridgeAccounts(accounts.readBridgeAccounts(), { providers: ['codex'] });
   must(input.account === undefined || input.account === accountContext.codex, 'WSL_ACCOUNT_MISMATCH', 'The Windows companion and Ubuntu client use different Codex accounts');
-  const relay = new native.NativeDesktopRelay({ accountSocketPath: native.accountRelaySocketPath() });
+  const relay = withDesktopRecovery(native);
   const verifyAccount = () => accounts.assertAccountIdentity(accountContext);
   const invoke = async (method, parameters, verify = verifyAccount, creationReceiptId) => {
     const response = await relay.requestDesktop(method, parameters, { accountContext, creationReceiptId,

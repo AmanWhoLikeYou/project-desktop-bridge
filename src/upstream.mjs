@@ -14,6 +14,7 @@ export function runtimeDirectory() {
 export const packageRoot = directory => path.join(directory, 'node_modules', upstreamName);
 
 const contracts = {
+  companion: ['native-relay-companion', ['createRelayServers', 'handleRelayRequest']],
   native: ['native-relay', ['NativeDesktopRelay', 'NativeDesktopRelay.prototype.requestDesktop', 'desktopTaskSocketPath', 'accountRelaySocketPath']],
   creationReceipts: ['native-creation-receipts', ['creationRequestHash']],
   accounts: ['bridge-account-context', ['readBridgeAccounts', 'requireBridgeAccounts', 'assertAccountIdentity']],
@@ -93,6 +94,7 @@ export function upstream(root = defaultRoot()) {
   const dependency = (specifier, required) => checkedImport(specifier, () =>
     isolated ? pathToFileURL(fallback.resolve(specifier)).href : dependencyUrl(specifier, fallback), required);
   return {
+    companion: () => load('companion'),
     relay: () => select(['native', 'accounts']),
     receipts: () => load('creationReceipts'),
     desktop: () => select(['native', 'creationReceipts', 'accounts', 'codexSender', 'agConfig', 'processEvidence']),

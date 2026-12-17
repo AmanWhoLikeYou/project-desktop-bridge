@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { assertChatScope, codexChatLimit, codexChatWindowReached, desktopSidecar, digest, directory, error, folderUris, must, sharedFolder, UUID, workspaceFolder, workspaceUris, wslHost } from './config.mjs';
 import { antigravityBaseline, antigravityLastInput, antigravityPage, codexResult, codexUserText, isReturn, observeAntigravityLog } from './transcript.mjs';
 import { upstream } from './upstream.mjs';
+import { withDesktopRecovery } from './relay-recovery.mjs';
 import { antigravityLinuxParent, conversationApi, inferWslTransport } from './wsl.mjs';
 import { conversationRequest, followUpArgs } from './options.mjs';
 import { warmCatalog } from './model-cache.mjs';
@@ -158,7 +159,7 @@ export async function createDesktop({ home = homedir(), modules, sidecarGuard, r
   run = execute, transcriptBytes, globalWorker = false, conversation = conversationApi,
   warmModels = warmCatalog } = {}) {
   const { native, creationReceipts, accounts, codexSender, agConfig, processEvidence } = modules ?? await upstream().desktop();
-  const relay = new native.NativeDesktopRelay({ socketPath: native.desktopTaskSocketPath(), accountSocketPath: native.accountRelaySocketPath() });
+  const relay = withDesktopRecovery(native);
   const agHome = path.join(home, '.gemini');
   const agProjectDirectory = path.join(agHome, 'config', 'projects');
   const hostId = remoteDispatch ? wslHost : 'local';
